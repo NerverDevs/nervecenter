@@ -192,6 +192,30 @@ func TestAmazonQuickStreamDropDoesNotSucceed(t *testing.T) {
 	}
 }
 
+func TestAmazonQuickRetriesRejectedTurnOnFreshThread(t *testing.T) {
+	var attempts atomic.Int64
+	ex, a := mockQuick(t, nil, func(conn *websocket.Conn, _ []byte) {
+		if attempts.Add(1) == 1 {
+			writeFrames(t, conn, `{"type":"turn_failed","code":"InternalServerException"}`)
+			return
+		}
+		writeFrames(t, conn, `{"type":"text_delta","payload":{"text":"recovered"}}`, `{"type":"turn_completed"}`)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req := clipexec.Request{Model: "fast", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}
+	out, err := ex.Execute(ctx, a, req, clipexec.Options{})
+	if err != nil {
+		t.Fatalf("expected auto-retry to recover a rejected turn, got %v", err)
+	}
+	if ojson.GetBytes(out.Payload, "choices.0.message.content").String() != "recovered" {
+		t.Fatalf("unexpected completion: %s", out.Payload)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2 (one rejection + one retry)", attempts.Load())
+	}
+}
+
 func TestAmazonQuickCancelClosesWebSocket(t *testing.T) {
 	connected := make(chan struct{})
 	closed := make(chan struct{})

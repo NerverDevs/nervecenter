@@ -129,16 +129,34 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, emit)
 		return res, thread, errChat
 	}
-	res, thread, err := attempt(plan)
-	if err != nil && matched != nil {
-		e.threads.drop(matched.id)
-		var upstream *upstreamError
-		if !sawOutput && thread == matched.id && errors.As(err, &upstream) && upstream.kind == "continuation" {
-			plan = planFor(nil)
-			res, thread, err = attempt(plan)
+	retryable := func(err error) bool {
+		var u *upstreamError
+		if !errors.As(err, &u) {
+			return false
+		}
+		switch u.kind {
+		case "continuation", "upstream", "truncated", "timeout":
+			return true
+		default:
+			return false
 		}
 	}
+	res, thread, err := attempt(plan)
+	// Auto-retry an intermittent upstream failure (rejected turn, dropped stream,
+	// lost thread) on a fresh thread so the client gets an answer instead of a
+	// 5xx. Retries drop the server-side cache and stop once any output streamed.
+	for retries := 0; err != nil && !sawOutput && retries < 2 && retryable(err); retries++ {
+		if matched != nil {
+			e.threads.drop(matched.id)
+			matched = nil
+		}
+		plan = planFor(nil)
+		res, thread, err = attempt(plan)
+	}
 	if err != nil {
+		if matched != nil {
+			e.threads.drop(matched.id)
+		}
 		return chatResult{}, err
 	}
 	if strings.TrimSpace(res.text) == "" {
