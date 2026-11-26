@@ -1,0 +1,338 @@
+package amazonquick
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	clipexec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+// Executor serves Amazon Quick agent modes over the provider WebSocket.
+type Executor struct {
+	cfg     *config.Config
+	threads *threadStore
+	dialer  websocket.Dialer
+}
+
+func init() {
+	coreauth.RegisterRefreshLeadProvider(ProviderKey, func() *time.Duration {
+		lead := 10 * time.Minute
+		return &lead
+	})
+}
+
+func NewExecutor(cfg *config.Config) *Executor {
+	return &Executor{cfg: cfg, threads: newThreadStore(), dialer: websocket.Dialer{EnableCompression: true}}
+}
+
+func (*Executor) Identifier() string                   { return ProviderKey }
+func (e *Executor) UsesConfig(cfg *config.Config) bool { return e.cfg == cfg }
+
+type preparedRequest struct {
+	session session
+	config  quickConfig
+	compose composeInput
+	model   string
+	body    []byte
+}
+
+func (e *Executor) prepare(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options, stream bool) (preparedRequest, error) {
+	if opts.Alt == "responses/compact" {
+		return preparedRequest{}, coreauth.NewRequestScopedError("Amazon Quick does not support Responses compaction", http.StatusNotImplemented)
+	}
+	if a == nil || len(a.Metadata) == 0 {
+		return preparedRequest{}, &upstreamError{kind: "credential", status: http.StatusUnauthorized, msg: "Amazon Quick: no account credentials"}
+	}
+	parsedModel := thinking.ParseSuffix(req.Model).ModelName
+	from := opts.SourceFormat
+	if from == "" {
+		from = sdktranslator.FormatOpenAI
+	}
+	to := sdktranslator.FormatOpenAI
+	if from != to && !sdktranslator.HasRequestTransformer(from, to) {
+		return preparedRequest{}, coreauth.NewRequestScopedError("Amazon Quick does not support the request protocol", http.StatusBadRequest)
+	}
+	body, err := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, parsedModel, req.Payload, stream, false)
+	if err != nil {
+		return preparedRequest{}, coreauth.NewRequestScopedError(err.Error(), http.StatusBadRequest)
+	}
+	r, errParse := parseRequest(body, parsedModel)
+	if errParse != nil {
+		return preparedRequest{}, errParse
+	}
+	cfg := defaultConfig()
+	sess := sessionFromAuth(a.Metadata, cfg)
+	sess.proxyURL = proxyFor(ctx, e.cfg, a)
+	// Resolve the suffix through the canonical thinking parser before
+	// translating the effort to Quick's wire values.
+	suffixEffort := thinking.ExtractReasoningEffort(nil, "", req.Model)
+	ci, errCompose := buildComposeInput(r, suffixEffort)
+	if errCompose != nil {
+		return preparedRequest{}, errCompose
+	}
+	if len(ci.items) == 0 {
+		return preparedRequest{}, coreauth.NewRequestScopedError("Amazon Quick: the request has no message text", http.StatusBadRequest)
+	}
+	return preparedRequest{session: sess, config: cfg, compose: ci, model: r.Model, body: body}, nil
+}
+
+func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequest, req clipexec.Request, opts clipexec.Options, onEvent func(streamEvent)) (chatResult, error) {
+	// Isolate thread reuse across credentials, replacements and downstream callers.
+	identity := digest(a.ID + "\x00" + p.session.wsHost + "\x00" + p.session.jwt)
+	conversation := conversationFrom(opts)
+	keys := p.compose.keys()
+	var matched *threadRecord
+	if conversation != "" {
+		matched = e.threads.match(identity, conversation, p.compose.systemDigest, keys)
+	}
+	if opts.SourceFormat == "" {
+		opts.SourceFormat = sdktranslator.FormatOpenAI
+	}
+	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, ProviderKey, p.model, ProviderKey, "payload", originalRequest(req, opts), req, opts, a))
+	plan := planFor(matched)
+	sawOutput := false
+	var emit func(streamEvent)
+	if onEvent != nil {
+		emit = func(ev streamEvent) {
+			sawOutput = true
+			onEvent(ev)
+		}
+	}
+	attempt := func(plan threadPlan) (chatResult, string, error) {
+		var uploader attachmentUploader
+		if p.config.attachments {
+			uploader = newAttachmentUploader(ctx, a.Metadata, p.session, p.session.proxyURL, plan.threadID)
+		}
+		in, err := compose(p.compose, p.session, p.config, plan, uploader)
+		if err != nil {
+			return chatResult{}, "", err
+		}
+		body, thread, errFinalize := finalizeTurn(ctx, p.session, p.config, in)
+		if errFinalize != nil {
+			return chatResult{}, "", errFinalize
+		}
+		res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, emit)
+		return res, thread, errChat
+	}
+	res, thread, err := attempt(plan)
+	if err != nil && matched != nil {
+		e.threads.drop(matched.id)
+		var upstream *upstreamError
+		if !sawOutput && thread == matched.id && errors.As(err, &upstream) && upstream.kind == "continuation" {
+			plan = planFor(nil)
+			res, thread, err = attempt(plan)
+		}
+	}
+	if err != nil {
+		return chatResult{}, err
+	}
+	if strings.TrimSpace(res.text) == "" {
+		if matched != nil {
+			e.threads.drop(matched.id)
+		}
+		return chatResult{}, &upstreamError{kind: "upstream", msg: "Amazon Quick returned no text"}
+	}
+	replies, errTools := parseClientToolCalls(res.text, p.compose.bridge())
+	if errTools != nil {
+		if matched != nil {
+			e.threads.drop(matched.id)
+		}
+		return chatResult{}, errTools
+	}
+	res.replies = replies
+	if len(replies) != 0 {
+		res.text = ""
+	}
+	if conversation != "" && thread == plan.threadID {
+		e.threads.commit(thread, identity, conversation, p.compose.systemDigest, keys, assistantMessageKey(res.text, res.replies))
+	} else if matched != nil {
+		e.threads.drop(matched.id)
+	}
+	return res, nil
+}
+
+func originalRequest(req clipexec.Request, opts clipexec.Options) []byte {
+	if len(opts.OriginalRequest) != 0 {
+		return opts.OriginalRequest
+	}
+	return req.Payload
+}
+
+func (e *Executor) Execute(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (out clipexec.Response, err error) {
+	reporter := helps.NewExecutorUsageReporter(ctx, e, req.Model, a)
+	defer reporter.TrackFailure(ctx, &err)
+	p, err := e.prepare(ctx, a, req, opts, false)
+	if err != nil {
+		return out, err
+	}
+	target := clipexec.ResponseFormatOrSource(opts)
+	translate := target != "" && target != sdktranslator.FormatOpenAI
+	if translate && !sdktranslator.HasNonStreamResponseTransformer(target, sdktranslator.FormatOpenAI) {
+		return out, coreauth.NewRequestScopedError("Amazon Quick does not support the response protocol", http.StatusBadRequest)
+	}
+	res, errTurn := e.runTurn(ctx, a, p, req, opts, nil)
+	if errTurn != nil {
+		return out, errTurn
+	}
+	var body []byte
+	if len(res.replies) != 0 {
+		body = toolCompletionJSON(p.model, res.text, res.replies, res.usage)
+	} else {
+		body = completionJSON(p.model, res)
+	}
+	if translate {
+		var state any
+		body = sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatOpenAI, target, p.model, originalRequest(req, opts), p.body, body, &state)
+	}
+	publishUsage(ctx, reporter, res.usage)
+	return clipexec.Response{Payload: body}, nil
+}
+
+func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clipexec.Request, opts clipexec.Options) (result *clipexec.StreamResult, err error) {
+	reporter := helps.NewExecutorUsageReporter(ctx, e, req.Model, a)
+	defer reporter.TrackFailure(ctx, &err)
+	p, err := e.prepare(ctx, a, req, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	target := clipexec.ResponseFormatOrSource(opts)
+	translate := target != "" && target != sdktranslator.FormatOpenAI
+	if translate && !sdktranslator.HasStreamResponseTransformer(target, sdktranslator.FormatOpenAI) {
+		return nil, coreauth.NewRequestScopedError("Amazon Quick does not support the stream protocol", http.StatusBadRequest)
+	}
+	id := "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	created := time.Now().Unix()
+	ch := make(chan clipexec.StreamChunk, 32)
+	original := originalRequest(req, opts)
+	if target == sdktranslator.FormatClaude && !ojson.GetBytesNoCopy(original, "stream").Bool() {
+		// The Messages converter checks the original body for streaming. The
+		// SDK can select ExecuteStream independently of that request field.
+		doc := ojson.NewDoc(original)
+		if errSet := doc.Set("stream", true); errSet != nil {
+			return nil, coreauth.NewRequestScopedError("Amazon Quick: invalid original Messages request", http.StatusBadRequest)
+		}
+		original = doc.Bytes()
+	}
+
+	go func() {
+		defer close(ch)
+		var state any
+		var claudeState *helps.ClaudeInputTokenState
+		if translate {
+			claudeState = helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatOpenAI, target, original)
+		}
+		deliver := func(chunk clipexec.StreamChunk) {
+			select {
+			case ch <- chunk:
+			case <-ctx.Done():
+			}
+		}
+		translateLine := func(line []byte) {
+			for _, b := range helps.TranslateStreamWithClaudeInputTokens(ctx, sdktranslator.FormatOpenAI, target, p.model, original, p.body, line, &state, claudeState) {
+				deliver(clipexec.StreamChunk{Payload: b})
+			}
+		}
+		emit := func(chunk []byte) {
+			if translate {
+				translateLine(append([]byte("data: "), chunk...))
+			} else {
+				deliver(clipexec.StreamChunk{Payload: chunk})
+			}
+		}
+		started := false
+		start := func() {
+			if !started {
+				started = true
+				reporter.MarkFirstResponseByte()
+				emit(chunkJSON(id, created, p.model, map[string]any{"role": "assistant"}, nil))
+			}
+		}
+		emitText := func(text string) {
+			start()
+			emit(chunkJSON(id, created, p.model, map[string]any{"content": text}, nil))
+		}
+		var bridge *bridgeStream
+		if p.compose.toolsActive {
+			bridge = &bridgeStream{onText: emitText, required: p.compose.requiresTool()}
+		}
+		res, errTurn := e.runTurn(ctx, a, p, req, opts, func(ev streamEvent) {
+			if ev.kind == "reasoning" {
+				start()
+				emit(chunkJSON(id, created, p.model, map[string]any{"reasoning_content": ev.text}, nil))
+			} else if bridge != nil {
+				bridge.push(ev.text)
+			} else {
+				emitText(ev.text)
+			}
+		})
+		if errTurn != nil {
+			reporter.PublishFailure(ctx, errTurn)
+			deliver(clipexec.StreamChunk{Err: errTurn})
+			return
+		}
+		start()
+		finish := "stop"
+		if len(res.replies) != 0 {
+			for i, r := range res.replies {
+				emit(chunkJSON(id, created, p.model, toolCallDelta(i, r), nil))
+			}
+			finish = "tool_calls"
+		} else if bridge != nil {
+			bridge.flushText()
+		}
+		emit(chunkJSON(id, created, p.model, map[string]any{}, finish))
+		emit(usageChunkJSON(id, created, p.model, res.usage))
+		if translate {
+			translateLine([]byte("data: [DONE]"))
+		}
+		publishUsage(ctx, reporter, res.usage)
+	}()
+	return &clipexec.StreamResult{Chunks: ch}, nil
+}
+
+func publishUsage(ctx context.Context, reporter *helps.UsageReporter, u usageInfo) {
+	reporter.SetResponseModel(u.model)
+	reporter.Publish(ctx, usage.Detail{
+		InputTokens: int64(u.prompt + u.cacheRead + u.cacheWrite), OutputTokens: int64(u.completion),
+		CachedTokens: int64(u.cacheRead), CacheReadTokens: int64(u.cacheRead), CacheCreationTokens: int64(u.cacheWrite), TotalTokens: int64(u.total),
+	})
+	reporter.EnsurePublished(ctx)
+}
+
+func (*Executor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, coreauth.NewRequestScopedError("Amazon Quick does not support direct HTTP", http.StatusNotImplemented)
+}
+
+func (*Executor) CountTokens(context.Context, *coreauth.Auth, clipexec.Request, clipexec.Options) (clipexec.Response, error) {
+	return clipexec.Response{}, coreauth.NewRequestScopedError("Amazon Quick does not support token counting", http.StatusNotImplemented)
+}
+
+func (e *Executor) Refresh(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	if a == nil {
+		return nil, errors.New("Amazon Quick: no credential to refresh")
+	}
+	updated := a.Clone()
+	patch, err := refreshTokens(ctx, updated.Metadata, proxyFor(clipexec.WithoutRequestProxyURL(ctx), e.cfg, updated))
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range patch {
+		updated.Metadata[k] = v
+	}
+	now := time.Now().UTC()
+	updated.UpdatedAt = now
+	updated.LastRefreshedAt = now
+	return updated, nil
+}

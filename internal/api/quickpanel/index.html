@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Amazon Quick 管理</title>
+  <link rel="stylesheet" href="/management/amazonquick/panel.css">
+  <script src="/management/amazonquick/panel.js" defer></script>
+</head>
+<body>
+  <header>
+    <a href="/management.html">← 通用管理面板</a>
+    <h1>Amazon Quick 管理</h1>
+    <p>登录、导入账号、查询额度和管理出站代理。</p>
+  </header>
+  <main>
+    <noscript><p>此页面需要 JavaScript 才能调用管理接口。</p></noscript>
+    <section id="access" aria-labelledby="access-title">
+      <h2 id="access-title">连接管理 API</h2>
+      <p>使用当前服务器的管理密钥，不是推理 API Key。密钥仅保留在此页面的内存中。</p>
+      <form id="unlock" hidden>
+        <label for="key">管理密钥</label>
+        <div class="row">
+          <input id="key" type="password" required autocomplete="off" spellcheck="false">
+          <button class="primary">连接</button>
+        </div>
+      </form>
+      <p id="access-status" role="status" hidden></p>
+    </section>
+    <div id="panel" hidden>
+      <div class="toolbar">
+        <nav aria-label="页面章节">
+          <a href="#sign-in">浏览器登录</a>
+          <a href="#batch-import">批量导入</a>
+          <a href="#proxies">代理池</a>
+          <a href="#accounts">账号与额度</a>
+        </nav>
+        <button id="lock" type="button">锁定面板</button>
+      </div>
+      <div class="notice">
+        <span id="status" role="status" aria-live="polite">已连接</span>
+        <button id="cancel-probe" type="button" hidden>取消测活</button>
+      </div>
+      <fieldset id="workspace" aria-label="Amazon Quick 管理操作">
+        <section id="sign-in" aria-labelledby="login-title">
+          <h2 id="login-title">浏览器登录</h2>
+          <p>仅在 AWS 页面登录并授权，本站不接收 AWS 密码。</p>
+          <form id="login-start">
+            <label for="login-account">登录目标</label>
+            <div class="row">
+              <select id="login-account"><option value="">添加新账号</option></select>
+              <button class="primary">生成登录链接</button>
+            </div>
+          </form>
+          <form id="login-step" hidden>
+            <h3 id="step-title"></h3>
+            <p>在新标签页打开 AWS 链接。跳转到 <code>http://127.0.0.1:18080/</code> 后，即使页面显示连接失败，也请从地址栏复制完整链接。</p>
+            <a id="aws-link" target="_blank" rel="noopener noreferrer">打开 AWS 页面 ↗</a>
+            <label for="callback">AWS 回调地址</label>
+            <input id="callback" type="text" placeholder="http://127.0.0.1:18080/…" required autocomplete="off" spellcheck="false">
+            <div class="row">
+              <button id="submit-callback" class="primary"></button>
+              <button id="cancel-login" type="button">取消登录</button>
+            </div>
+          </form>
+        </section>
+        <section id="batch-import" aria-labelledby="import-title">
+          <h2 id="import-title">批量导入账号</h2>
+          <p>支持单条 JSON、数组或 <code>{"accounts":[…]}</code>，最多 100 条。不会覆盖已有账号。</p>
+          <form id="account-import">
+            <label for="account-json">账号 JSON</label>
+            <textarea id="account-json" rows="5" required autocomplete="off" spellcheck="false"></textarea>
+            <label for="import-mode">账号代理</label>
+            <select id="import-mode">
+              <option value="">保留记录设置，缺省时按池设置处理</option>
+              <option value="auto">从已验证的代理池分配</option>
+              <option value="manual">为本批次指定代理</option>
+              <option value="none">清除账号代理，继承全局设置</option>
+            </select>
+            <label id="import-proxy-label" hidden>代理地址
+              <input id="import-proxy" type="password" autocomplete="off" spellcheck="false" placeholder="http://user:pass@host:port">
+            </label>
+            <button class="primary">导入账号</button>
+          </form>
+        </section>
+        <section id="proxies" aria-labelledby="pool-title">
+          <h2 id="pool-title">代理池</h2>
+          <p>测活验证到 Quick 的 TLS 连接，不发送账号令牌，也不查询出口 IP。</p>
+          <form id="proxy-import">
+            <label for="proxy-text">代理列表 · 每行一条</label>
+            <textarea id="proxy-text" rows="4" placeholder="host:port[:user:pass] 或完整的代理 URL" autocomplete="off" spellcheck="false"></textarea>
+            <div class="row">
+              <button>导入代理</button>
+              <button id="auto-proxies" type="button" class="primary">导入 → 测活 → 分配</button>
+            </div>
+          </form>
+          <div class="row">
+            <button id="probe" type="button">测活</button>
+            <button id="bulk-apply" type="button">批量分配</button>
+            <button id="export" type="button">导出代理</button>
+            <button id="refresh" type="button">刷新列表</button>
+          </div>
+          <label class="check"><input type="checkbox" id="replace"> 批量分配时覆盖已有账号代理</label>
+          <form id="pool-settings" class="row">
+            <label class="check"><input type="checkbox" id="auto-assign"> 为未指定代理的新账号自动分配</label>
+            <button>保存设置</button>
+          </form>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="代理列表">
+            <table>
+              <caption id="pool-summary">代理池</caption>
+              <thead><tr><th scope="col">代理</th><th scope="col">状态</th><th scope="col">延迟</th><th scope="col">最后测活（UTC）</th></tr></thead>
+              <tbody id="pool-rows"></tbody>
+            </table>
+          </div>
+        </section>
+        <section id="accounts" aria-labelledby="accounts-title">
+          <h2 id="accounts-title">账号与额度</h2>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="账号列表">
+            <table>
+              <caption id="account-summary">Quick 账号</caption>
+              <thead><tr><th scope="col">账号文件</th><th scope="col">当前账号代理</th></tr></thead>
+              <tbody id="account-rows"></tbody>
+            </table>
+          </div>
+          <form id="assignment">
+            <label for="account">选择账号</label>
+            <select id="account" required><option value="">请选择</option></select>
+            <label for="assign-mode">分配方式</label>
+            <select id="assign-mode">
+              <option value="auto">从已验证的代理池自动分配</option>
+              <option value="pool">从已验证的代理池手动选择</option>
+              <option value="manual">手填代理地址</option>
+              <option value="none">清除账号代理，继承全局设置</option>
+            </select>
+            <label id="pool-choice-label" hidden>已验证的代理
+              <select id="pool-choice"><option value="">请选择</option></select>
+            </label>
+            <label id="assign-proxy-label" hidden>代理地址
+              <input id="assign-proxy" type="password" autocomplete="off" spellcheck="false" placeholder="http://user:pass@host:port">
+            </label>
+            <div class="row">
+              <button class="primary">保存账号代理</button>
+              <button id="quota" type="button">查询所选账号额度</button>
+            </div>
+          </form>
+          <div id="quota-result" hidden>
+            <h3>只读额度</h3>
+            <ul id="quota-details"></ul>
+          </div>
+        </section>
+      </fieldset>
+    </div>
+  </main>
+</body>
+</html>
