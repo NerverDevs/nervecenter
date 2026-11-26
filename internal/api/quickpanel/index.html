@@ -107,6 +107,9 @@
           <label class="check"><input type="checkbox" id="replace"> 批量分配时覆盖已有账号代理</label>
           <form id="pool-settings" class="row">
             <label class="check"><input type="checkbox" id="auto-assign"> 为未指定代理的新账号自动分配</label>
+            <label>首字延迟（秒）
+              <input id="first-byte-delay" type="number" min="0" max="60" step="0.1" value="0" autocomplete="off">
+            </label>
             <button>保存设置</button>
           </form>
           <div class="table-scroll" tabindex="0" role="region" aria-label="代理列表">

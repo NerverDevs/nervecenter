@@ -35,7 +35,8 @@ type Pool struct {
 }
 
 type Settings struct {
-	AutoAssign bool `json:"auto_assign"`
+	AutoAssign       bool `json:"auto_assign"`
+	FirstByteDelayMs int  `json:"first_byte_delay_ms"`
 }
 
 // Normalize accepts a concrete proxy URL or legacy host:port[:user:password] shorthand.

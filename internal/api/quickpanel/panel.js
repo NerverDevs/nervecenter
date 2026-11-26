@@ -91,7 +91,10 @@
       if (item.status === "ready" && item.id) ready.push([item.id, `${index + 1}. ${item.url}`]);
     });
     options("pool-choice", "请选择", ready);
-    if (data.settings) el("auto-assign").checked = data.settings.auto_assign;
+    if (data.settings) {
+      el("auto-assign").checked = data.settings.auto_assign;
+      el("first-byte-delay").value = ((data.settings.first_byte_delay_ms || 0) / 1000).toString();
+    }
     renderPoolPage();
   }
 
@@ -555,9 +558,14 @@
     message("status", "已刷新代理和账号。");
   });
   submit("pool-settings", "status", "正在保存设置…", async () => {
-    const data = await request(pool + "/settings", "PATCH", { auto_assign: el("auto-assign").checked });
+    const seconds = Math.max(0, Math.min(60, Number(el("first-byte-delay").value) || 0));
+    const data = await request(pool + "/settings", "PATCH", {
+      auto_assign: el("auto-assign").checked,
+      first_byte_delay_ms: Math.round(seconds * 1000),
+    });
     el("auto-assign").checked = data.settings.auto_assign;
-    message("status", "已保存自动分配设置。");
+    el("first-byte-delay").value = ((data.settings.first_byte_delay_ms || 0) / 1000).toString();
+    message("status", "已保存设置。");
   });
   button("export", "准备导出…", async () => {
     if (!confirm("导出的文件包含代理用户名和密码。确认下载？")) return message("status", "未导出代理。");

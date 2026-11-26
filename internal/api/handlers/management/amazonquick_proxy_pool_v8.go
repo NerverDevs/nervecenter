@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/amazonquick"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/amazonquick/proxypool"
 )
 
@@ -180,10 +181,15 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 		return
 	}
 	var input struct {
-		AutoAssign *bool `json:"auto_assign"`
+		AutoAssign       *bool `json:"auto_assign"`
+		FirstByteDelayMs *int  `json:"first_byte_delay_ms"`
 	}
-	if err := json.Unmarshal(raw, &input); err != nil || input.AutoAssign == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "auto_assign must be a boolean"})
+	if err := json.Unmarshal(raw, &input); err != nil || (input.AutoAssign == nil && input.FirstByteDelayMs == nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "provide auto_assign and/or first_byte_delay_ms"})
+		return
+	}
+	if input.FirstByteDelayMs != nil && (*input.FirstByteDelayMs < 0 || *input.FirstByteDelayMs > 60000) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "first_byte_delay_ms must be between 0 and 60000"})
 		return
 	}
 	h.quickProxyPool.mu.Lock()
@@ -193,11 +199,18 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 		quickPoolError(c, http.StatusServiceUnavailable, errPath)
 		return
 	}
-	settings := proxypool.Settings{AutoAssign: *input.AutoAssign}
+	settings, _ := proxypool.LoadSettings(path)
+	if input.AutoAssign != nil {
+		settings.AutoAssign = *input.AutoAssign
+	}
+	if input.FirstByteDelayMs != nil {
+		settings.FirstByteDelayMs = *input.FirstByteDelayMs
+	}
 	if errSave := settings.Save(path); errSave != nil {
 		quickPoolError(c, http.StatusInternalServerError, errSave)
 		return
 	}
+	amazonquick.SetStreamOpenDelayMs(settings.FirstByteDelayMs)
 	c.JSON(http.StatusOK, gin.H{"settings": settings})
 }
 

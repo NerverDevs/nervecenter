@@ -34,6 +34,9 @@ func init() {
 }
 
 func NewExecutor(cfg *config.Config) *Executor {
+	if cfg != nil {
+		loadStreamOpenDelay(cfg.AuthDir)
+	}
 	return &Executor{cfg: cfg, threads: newThreadStore(), dialer: websocket.Dialer{EnableCompression: true}}
 }
 
@@ -269,7 +272,16 @@ func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clip
 		}
 		// Open the stream immediately with the assistant role delta so the client
 		// sees first bytes at network latency instead of waiting for Amazon Quick's
-		// first token (the model can think for seconds before any content).
+		// first token. An optional, panel-configured delay can pace this to a more
+		// natural first-token cadence.
+		if d := streamOpenDelay(); d > 0 {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				deliver(clipexec.StreamChunk{Err: ctx.Err()})
+				return
+			}
+		}
 		start()
 		res, errTurn := e.runTurn(ctx, a, p, req, opts, func(ev streamEvent) {
 			if ev.kind == "reasoning" {
