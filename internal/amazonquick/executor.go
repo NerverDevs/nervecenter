@@ -267,6 +267,10 @@ func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clip
 		if p.compose.toolsActive {
 			bridge = &bridgeStream{onText: emitText, required: p.compose.requiresTool()}
 		}
+		// Open the stream immediately with the assistant role delta so the client
+		// sees first bytes at network latency instead of waiting for Amazon Quick's
+		// first token (the model can think for seconds before any content).
+		start()
 		res, errTurn := e.runTurn(ctx, a, p, req, opts, func(ev streamEvent) {
 			if ev.kind == "reasoning" {
 				start()

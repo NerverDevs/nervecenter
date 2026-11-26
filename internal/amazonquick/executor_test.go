@@ -220,7 +220,12 @@ func TestAmazonQuickCancelClosesWebSocket(t *testing.T) {
 	}
 	for chunk := range stream.Chunks {
 		if chunk.Err == nil {
-			t.Fatalf("unexpected successful chunk after cancellation: %s", chunk.Payload)
+			// The stream now opens with a content-free assistant role delta before
+			// cancellation lands; only leaked content/reasoning/tool output is a failure.
+			payload := string(chunk.Payload)
+			if strings.Contains(payload, `"content"`) || strings.Contains(payload, `"reasoning_content"`) || strings.Contains(payload, `"tool_calls"`) {
+				t.Fatalf("unexpected content chunk after cancellation: %s", payload)
+			}
 		}
 	}
 }
