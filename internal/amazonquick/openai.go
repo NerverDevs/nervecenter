@@ -1,0 +1,444 @@
+package amazonquick
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/google/uuid"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+)
+
+var quickModes = map[string]bool{"smart": true, "fast": true, "balanced": true, "auto": true, "advanced": true}
+
+// one-line tool listing with up to this many description characters
+const toolDetail = 160
+
+type openaiMessage struct {
+	Role       string           `json:"role"`
+	Content    json.RawMessage  `json:"content"`
+	Name       string           `json:"name"`
+	ToolCallID string           `json:"tool_call_id"`
+	ToolCalls  []openaiToolCall `json:"tool_calls"`
+}
+
+type openaiChatRequest struct {
+	Model             string          `json:"model"`
+	Messages          []openaiMessage `json:"messages"`
+	Stream            bool            `json:"stream"`
+	Tools             []openaiTool    `json:"tools"`
+	Functions         []toolDef       `json:"functions"`
+	ToolChoice        json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+	ReasoningEffort   string          `json:"reasoning_effort"`
+	Reasoning         *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+	WebSearchEnabled *bool `json:"web_search_enabled"`
+}
+
+// resolveThinkingEffort maps a request's requested reasoning effort to Amazon
+// Quick's thinking_effort (off/low/medium/high). When a request does not ask
+// for one, a sensible default is chosen from the Quick mode so "smart" actually
+// reasons by default; fast stays off to keep it fast.
+func resolveThinkingEffort(requested, mode string) string {
+	switch strings.ToLower(strings.TrimSpace(requested)) {
+	case "none", "off":
+		return "off"
+	case "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "xhigh", "max":
+		return "high"
+	}
+	switch mode {
+	case "fast":
+		return "off"
+	case "balanced":
+		return "medium"
+	case "smart", "auto":
+		return "high"
+	default:
+		return ""
+	}
+}
+
+// bridgeInfo describes the client-tool bridge for one request.
+type bridgeInfo struct {
+	active   bool
+	allowed  map[string]bool
+	parallel bool
+	required bool
+}
+
+func (e *upstreamError) StatusCode() int {
+	if e.status != 0 {
+		return e.status
+	}
+	if e.IsRequestScoped() {
+		return http.StatusBadRequest
+	}
+	return http.StatusBadGateway
+}
+
+func (e *upstreamError) IsRequestScoped() bool {
+	return e.kind == "too_large" || e.kind == "blocked"
+}
+
+func (e *upstreamError) IsStreamTruncated() bool { return e.kind == "truncated" }
+
+// contentText flattens an OpenAI message content (string or content parts).
+func contentText(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s, true
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			switch p.Type {
+			case "text", "input_text", "output_text":
+			default:
+				return "", false
+			}
+			if p.Text != "" {
+				if b.Len() > 0 {
+					b.WriteString("\n")
+				}
+				b.WriteString(p.Text)
+			}
+		}
+		return b.String(), true
+	}
+	return "", false
+}
+
+// quickMode maps a requested model name to an Amazon Quick agent mode.
+func quickMode(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	if m == autoModelID {
+		return "auto"
+	}
+	if quickModes[m] {
+		return m
+	}
+	if strings.Contains(m, "haiku") || strings.Contains(m, "mini") || strings.Contains(m, "nano") || strings.Contains(m, "fast") || strings.Contains(m, "flash") {
+		return "fast"
+	}
+	return "smart"
+}
+
+func parseToolChoice(raw json.RawMessage) (string, string) {
+	if len(raw) == 0 {
+		return "auto", ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.ToLower(strings.TrimSpace(s)), ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) == nil {
+		if fn, ok := m["function"].(map[string]any); ok {
+			if n, ok := fn["name"].(string); ok {
+				return "function", strings.TrimSpace(n)
+			}
+		}
+		if n, ok := m["name"].(string); ok {
+			return "function", strings.TrimSpace(n)
+		}
+		if t, ok := m["type"].(string); ok {
+			return strings.ToLower(strings.TrimSpace(t)), ""
+		}
+	}
+	return "auto", ""
+}
+
+func argOrEmpty(args string) string {
+	if strings.TrimSpace(args) == "" {
+		return "{}"
+	}
+	return args
+}
+
+// buildComposeInput converts an OpenAI chat request into the raw pieces of one
+// Amazon Quick turn: one item per non-system message (with the key that
+// identifies it for thread reuse) and the system instructions. Assistant tool
+// calls and tool results are labelled as history (not markers) so the model
+// does not repeat a call.
+func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput, error) {
+	defs := toolDefinitions(req.Tools, req.Functions)
+	mode, name := parseToolChoice(req.ToolChoice)
+	parallel := req.ParallelToolCalls == nil || *req.ParallelToolCalls
+	if (mode == "required" && len(defs) == 0) || (mode == "function" && !allowedNames(defs)[name]) {
+		return composeInput{}, coreauth.NewRequestScopedError("Amazon Quick: tool_choice requires a declared tool", http.StatusBadRequest)
+	}
+
+	// Map tool-call ids to names so tool results can name their call.
+	toolNames := map[string]string{}
+	for _, m := range req.Messages {
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" && tc.Function.Name != "" {
+				toolNames[tc.ID] = tc.Function.Name
+			}
+		}
+	}
+
+	var systems []string
+	var items []msgItem
+	for _, m := range req.Messages {
+		text, supported := contentText(m.Content)
+		if !supported {
+			return composeInput{}, coreauth.NewRequestScopedError("Amazon Quick supports text message content only", http.StatusBadRequest)
+		}
+		role := strings.ToLower(m.Role)
+		switch role {
+		case "system", "developer":
+			if strings.TrimSpace(text) != "" {
+				systems = append(systems, text)
+			}
+		case "assistant":
+			var lines []string
+			var calls []parsedReply
+			if strings.TrimSpace(text) != "" {
+				lines = append(lines, "Assistant: "+text)
+			}
+			for _, tc := range m.ToolCalls {
+				id := strings.TrimSpace(tc.ID)
+				if id == "" {
+					id = "unknown"
+				}
+				nm := strings.TrimSpace(tc.Function.Name)
+				if nm == "" {
+					nm = "unknown"
+				}
+				args := strings.TrimSpace(argOrEmpty(tc.Function.Arguments))
+				calls = append(calls, parsedReply{id: id, name: nm, arguments: args})
+				lines = append(lines, fmt.Sprintf("Assistant tool call (id=%s, name=%s): %s", id, nm, args))
+			}
+			if len(lines) > 0 {
+				items = append(items, msgItem{key: assistantMessageKey(text, calls), block: strings.Join(lines, "\n")})
+			}
+		case "tool":
+			id := strings.TrimSpace(m.ToolCallID)
+			nm := strings.TrimSpace(m.Name)
+			if nm == "" && id != "" {
+				nm = toolNames[id]
+			}
+			var meta []string
+			if id != "" {
+				meta = append(meta, "call_id="+id)
+			}
+			if nm != "" {
+				meta = append(meta, "name="+nm)
+			}
+			body := text
+			if strings.TrimSpace(body) == "" {
+				body = "(empty)"
+			}
+			label := ""
+			if len(meta) > 0 {
+				label = " (" + strings.Join(meta, ", ") + ")"
+			}
+			items = append(items, msgItem{
+				key:   messageKey("tool", id, nm, text),
+				block: fmt.Sprintf("Tool result%s: %s", label, body),
+			})
+		default:
+			if strings.TrimSpace(text) != "" {
+				items = append(items, msgItem{key: messageKey("user", "", "", text), block: text})
+			}
+		}
+	}
+
+	systemInstr := strings.Join(systems, "\n\n")
+	toolsActive := len(defs) > 0 && mode != "none"
+	toolSig := ""
+	if toolsActive {
+		definitions, errDefinitions := json.Marshal(defs)
+		if errDefinitions != nil {
+			return composeInput{}, coreauth.NewRequestScopedError("Amazon Quick: invalid tool definitions", http.StatusBadRequest)
+		}
+		toolSig = fmt.Sprintf("%q:%q:%t:%s", mode, name, parallel, definitions)
+	}
+
+	reqEffort := firstNonEmpty(suffixEffort, strings.TrimSpace(req.ReasoningEffort))
+	if reqEffort == "" && req.Reasoning != nil {
+		reqEffort = strings.TrimSpace(req.Reasoning.Effort)
+	}
+	quick := quickMode(req.Model)
+	webSearch := false
+	if req.WebSearchEnabled != nil {
+		webSearch = *req.WebSearchEnabled
+	}
+
+	return composeInput{
+		model:          quick,
+		systemInstr:    systemInstr,
+		systemDigest:   digest(systemInstr + "\x00" + toolSig),
+		items:          items,
+		defs:           defs,
+		mode:           mode,
+		name:           name,
+		parallel:       parallel,
+		toolsActive:    toolsActive,
+		thinkingEffort: resolveThinkingEffort(reqEffort, quick),
+		webSearch:      webSearch,
+	}, nil
+}
+
+// assistantMessageKey fingerprints the downstream-visible reply, including
+// function calls. Ignore JSON formatting differences in returned arguments.
+func assistantMessageKey(text string, calls []parsedReply) string {
+	var fingerprint strings.Builder
+	fmt.Fprintf(&fingerprint, "%q", text)
+	for _, call := range calls {
+		args := strings.TrimSpace(call.arguments)
+		var compact bytes.Buffer
+		if errCompact := json.Compact(&compact, []byte(args)); errCompact == nil {
+			args = compact.String()
+		}
+		fmt.Fprintf(&fingerprint, ":%q:%q:%q", call.id, call.name, args)
+	}
+	return "assistant:" + digest(fingerprint.String())
+}
+
+// parseRequest decodes the translated chat request and trusts the routed model
+// over the model alias that arrived in the request body.
+func parseRequest(payload []byte, model string) (openaiChatRequest, error) {
+	var r openaiChatRequest
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return r, coreauth.NewRequestScopedError("Amazon Quick: invalid chat request", http.StatusBadRequest)
+	}
+	if model != "" {
+		r.Model = model
+	}
+	return r, nil
+}
+
+func usageJSON(u usageInfo) map[string]any {
+	prompt := u.prompt + u.cacheRead + u.cacheWrite
+	out := map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": u.completion,
+		"total_tokens":      prompt + u.completion,
+	}
+	if u.cacheRead > 0 || u.cacheWrite > 0 {
+		details := map[string]any{}
+		if u.cacheRead > 0 {
+			details["cached_tokens"] = u.cacheRead
+		}
+		if u.cacheWrite > 0 {
+			details["cache_creation_tokens"] = u.cacheWrite
+		}
+		out["prompt_tokens_details"] = details
+	}
+	return out
+}
+
+// usageChunkJSON builds the terminal streaming chunk that carries only usage,
+// following the OpenAI include_usage convention (empty choices + usage). The
+// host's stream usage parser reads this to record output and cache tokens.
+func usageChunkJSON(id string, created int64, model string, u usageInfo) []byte {
+	out := map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []any{},
+		"usage":   usageJSON(u),
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// completionJSON builds a non-streaming OpenAI chat completion of plain text.
+func completionJSON(model string, res chatResult) []byte {
+	message := map[string]any{"role": "assistant", "content": res.text}
+	if strings.TrimSpace(res.reasoning) != "" {
+		message["reasoning_content"] = res.reasoning
+	}
+	out := map[string]any{
+		"id":      "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   model,
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       message,
+			"finish_reason": "stop",
+		}},
+		"usage": usageJSON(res.usage),
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// toolCompletionJSON builds a non-streaming completion that returns tool calls.
+func toolCompletionJSON(model, text string, replies []parsedReply, usage usageInfo) []byte {
+	calls := make([]any, 0, len(replies))
+	for i, r := range replies {
+		calls = append(calls, map[string]any{
+			"id":       r.id,
+			"type":     "function",
+			"index":    i,
+			"function": map[string]any{"name": r.name, "arguments": r.arguments},
+		})
+	}
+	var content any
+	if strings.TrimSpace(text) != "" {
+		content = text
+	}
+	out := map[string]any{
+		"id":      "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   model,
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": content, "tool_calls": calls},
+			"finish_reason": "tool_calls",
+		}},
+		"usage": usageJSON(usage),
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// chunkJSON builds one OpenAI streaming chunk.
+func chunkJSON(id string, created int64, model string, delta map[string]any, finish any) []byte {
+	out := map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
+
+// toolCallDelta builds a streaming delta that carries one tool call.
+func toolCallDelta(index int, r parsedReply) map[string]any {
+	return map[string]any{
+		"tool_calls": []any{map[string]any{
+			"index":    index,
+			"id":       r.id,
+			"type":     "function",
+			"function": map[string]any{"name": r.name, "arguments": r.arguments},
+		}},
+	}
+}

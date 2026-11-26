@@ -1,0 +1,249 @@
+diff --git a/src/features/authFiles/components/AuthFileQuotaSection.tsx b/src/features/authFiles/components/AuthFileQuotaSection.tsx
+index 9b6daa3..2f9b896 100644
+--- a/src/features/authFiles/components/AuthFileQuotaSection.tsx
++++ b/src/features/authFiles/components/AuthFileQuotaSection.tsx
+@@ -8,7 +8,7 @@ import {
+   useQuotaStore,
+ } from '@/stores';
+ import type { AuthFileItem, ClaudeQuotaState } from '@/types';
+-import { getStatusFromError } from '@/utils/quota';
++import { getStatusFromError, usesNativeAmazonQuickQuota } from '@/utils/quota';
+ import { getQuotaCacheKey } from '@/utils/quota/identity';
+ import { isRuntimeOnlyAuthFile, type QuotaProviderType } from '@/features/authFiles/constants';
+ import { Button } from '@/components/ui/Button';
+@@ -43,6 +43,8 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
+   const [resettingQuota, setResettingQuota] = useState(false);
+   const adapter = QUOTA_ADAPTERS[quotaType];
+   const cacheKey = getQuotaCacheKey(file);
++  const nativeQuick = usesNativeAmazonQuickQuota(file);
++  const quotaReadDisabled = Boolean(file.disabled) && !nativeQuick;
+
+   const quota = useQuotaStore((state) => {
+     if (quotaType === 'antigravity')
+@@ -67,7 +69,7 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
+   const refreshQuotaForFile = useCallback(async () => {
+     if (disableControls) return;
+     if (isRuntimeOnlyAuthFile(file)) return;
+-    if (file.disabled) return;
++    if (quotaReadDisabled) return;
+     if (quota?.status === 'loading' || resettingQuota) return;
+
+     const cacheGeneration = captureQuotaCacheGeneration(file.name);
+@@ -106,6 +108,7 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
+     disableControls,
+     file,
+     quota?.status,
++    quotaReadDisabled,
+     resettingQuota,
+     showNotification,
+     t,
+@@ -163,11 +166,10 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
+   ]);
+
+   const quotaStatus = quota?.status ?? 'idle';
+-  const canRefreshQuota = !disableControls && !file.disabled && !resettingQuota;
+-  const canUseResetQuota = canRefreshQuota && quotaStatus !== 'loading';
+-  // Idle state already renders a clickable "click to refresh" prompt; only offer the
+-  // explicit refresh button once quota has been requested so it can be refreshed again.
+-  const showRefreshQuotaAction = quotaStatus !== 'idle';
++  const canRefreshQuota = !disableControls && !quotaReadDisabled && !resettingQuota;
++  const canUseResetQuota = canRefreshQuota && !file.disabled && quotaStatus !== 'loading';
++  // Native Quick offers a read-only refresh even when inference is disabled.
++  const showRefreshQuotaAction = nativeQuick || quotaStatus !== 'idle';
+   const showResetQuotaAction = quota !== undefined && Boolean(adapter.canResetQuota?.(quota));
+   const resetQuotaAction =
+     adapter.resetQuota && showResetQuotaAction ? (
+@@ -192,14 +194,16 @@ export function AuthFileQuotaSection(props: AuthFileQuotaSectionProps) {
+       {quotaStatus === 'loading' ? (
+         <div className={styles.quotaMessage}>{t(`${adapter.i18nPrefix}.loading`)}</div>
+       ) : quotaStatus === 'idle' ? (
+-        <button
+-          type="button"
+-          className={`${styles.quotaMessage} ${styles.quotaMessageAction}`}
+-          onClick={() => void refreshQuotaForFile()}
+-          disabled={!canRefreshQuota}
+-        >
+-          {t(`${adapter.i18nPrefix}.idle`)}
+-        </button>
++        !nativeQuick && (
++          <button
++            type="button"
++            className={`${styles.quotaMessage} ${styles.quotaMessageAction}`}
++            onClick={() => void refreshQuotaForFile()}
++            disabled={!canRefreshQuota}
++          >
++            {t(`${adapter.i18nPrefix}.idle`)}
++          </button>
++        )
+       ) : quotaStatus === 'error' && quota ? (
+         <div className={styles.quotaError}>
+           <QuotaErrorMessage quota={quota} i18nPrefix={adapter.i18nPrefix} />
+diff --git a/src/features/authFiles/logic.ts b/src/features/authFiles/logic.ts
+index 55afd42..da932b3 100644
+--- a/src/features/authFiles/logic.ts
++++ b/src/features/authFiles/logic.ts
+@@ -4,7 +4,7 @@
+  */
+
+ import type { AuthFileItem } from '@/types';
+-import { isPluginQuotaFile, resolveAuthProvider } from '@/utils/quota';
++import { isPluginQuotaFile, resolveAuthProvider, usesNativeAmazonQuickQuota } from '@/utils/quota';
+ import {
+   QUOTA_PROVIDER_TYPES,
+   getAuthFileStatusMessage,
+@@ -32,6 +32,9 @@ export const resolveAuthFileQuotaType = (
+   if (!filter) return null;
+
+   const provider = resolveAuthProvider(file);
++  if (usesNativeAmazonQuickQuota(file)) {
++    return filter === 'all' || filter === provider ? 'plugin' : null;
++  }
+   if (isPluginQuotaFile(file)) {
+     if (filter !== 'all' && filter !== 'plugin' && provider !== filter) return null;
+     return 'plugin';
+diff --git a/src/features/quota/providers/plugin/data.ts b/src/features/quota/providers/plugin/data.ts
+index 6e8c7ef..0130cb2 100644
+--- a/src/features/quota/providers/plugin/data.ts
++++ b/src/features/quota/providers/plugin/data.ts
+@@ -15,6 +15,7 @@ import {
+   isDisabledAuthFile,
+   isPluginQuotaFile,
+   selectedQuotaPluginId,
++  usesNativeAmazonQuickQuota,
+ } from '@/utils/quota';
+ import type { QuotaProviderData } from '../types';
+
+@@ -119,13 +120,11 @@ export const resetPluginQuotaRouteCache = () => {
+   pluginListCache = null;
+ };
+
+-export const fetchPluginQuota = async (
++const fetchPluginQuotaPayload = async (
+   file: AuthFileItem,
++  authIndex: string,
+   t: TFunction
+-): Promise<PluginQuotaData> => {
+-  const authIndex = normalizeAuthIndex(file.authIndex ?? file['auth_index']);
+-  if (!authIndex) throw new Error(t('plugin_quota.missing_auth_index'));
+-
++): Promise<PluginQuotaPayload> => {
+   const provider = String(file.quotaProvider ?? file['quota_provider'] ?? '').trim();
+   // New v8 credentials carry the host's authoritative selection, including multi-provider
+   // plugins and healthy alternatives. Do not re-resolve it against a stale plugin list.
+@@ -137,10 +136,23 @@ export const fetchPluginQuota = async (
+   }
+   if (!pluginId) throw new Error(t('plugin_quota.plugin_not_found', { provider }));
+
+-  const payload = await apiClient.post<PluginQuotaPayload>(
+-    `/plugins/${encodeURIComponent(pluginId)}/quota`,
+-    { auth_index: authIndex }
+-  );
++  return apiClient.post<PluginQuotaPayload>(`/plugins/${encodeURIComponent(pluginId)}/quota`, {
++    auth_index: authIndex,
++  });
++};
++
++export const fetchPluginQuota = async (
++  file: AuthFileItem,
++  t: TFunction
++): Promise<PluginQuotaData> => {
++  const authIndex = normalizeAuthIndex(file.authIndex ?? file['auth_index']);
++  if (!authIndex) throw new Error(t('plugin_quota.missing_auth_index'));
++
++  const payload = usesNativeAmazonQuickQuota(file)
++    ? await apiClient.get<PluginQuotaPayload>('/credentials/quota', {
++        params: { auth_index: authIndex },
++      })
++    : await fetchPluginQuotaPayload(file, authIndex, t);
+   return {
+     groups: buildAntigravityQuotaGroups(payload),
+     subscription: normalizeSubscription(payload.subscription),
+diff --git a/src/utils/quota/identity.ts b/src/utils/quota/identity.ts
+index 1c0f9c8..2ce3cb6 100644
+--- a/src/utils/quota/identity.ts
++++ b/src/utils/quota/identity.ts
+@@ -1,6 +1,6 @@
+ import type { AuthFileItem } from '@/types';
+ import { normalizeRecentRequestAuthIndex } from '@/utils/recentRequests';
+-import { isDevinFile, isPluginQuotaFile } from './validators';
++import { isDevinFile, isPluginQuotaFile, usesNativeAmazonQuickQuota } from './validators';
+
+ const QUOTA_IDENTITY_SEPARATOR = '\0';
+
+@@ -9,7 +9,9 @@ const QUOTA_IDENTITY_SEPARATOR = '\0';
+  * from one physical file, distinguished by auth_index.
+  */
+ export function getQuotaCacheKey(file: AuthFileItem): string {
+-  if (!isDevinFile(file) && !isPluginQuotaFile(file)) return file.name;
++  if (!isDevinFile(file) && !isPluginQuotaFile(file) && !usesNativeAmazonQuickQuota(file)) {
++    return file.name;
++  }
+   const authIndex = normalizeRecentRequestAuthIndex(file.authIndex);
+   return `${file.name}${QUOTA_IDENTITY_SEPARATOR}${authIndex ?? ''}`;
+ }
+diff --git a/src/utils/quota/validators.ts b/src/utils/quota/validators.ts
+index bf59922..eebb79e 100644
+--- a/src/utils/quota/validators.ts
++++ b/src/utils/quota/validators.ts
+@@ -64,6 +64,11 @@ export function isPluginQuotaFile(file: AuthFileItem): boolean {
+   return supported === true || supported === 'true' || supported === '1';
+ }
+
++/** Native Amazon Quick quota uses the read-only v8 credential route, not a plugin. */
++export function usesNativeAmazonQuickQuota(file: AuthFileItem): boolean {
++  return resolveAuthProvider(file) === 'amazonquick' && !isPluginQuotaFile(file);
++}
++
+ export function isDisabledAuthFile(file: AuthFileItem): boolean {
+   const raw = (file as { disabled?: unknown }).disabled;
+   if (typeof raw === 'boolean') return raw;
+diff --git a/tests/pluginQuota.test.ts b/tests/pluginQuota.test.ts
+index 281dee0..259f3dd 100644
+--- a/tests/pluginQuota.test.ts
++++ b/tests/pluginQuota.test.ts
+@@ -56,6 +56,45 @@ const classes = bindQuotaClasses(
+ const renderQuota = (quota: PluginQuotaState) =>
+   renderToStaticMarkup(createElement(PluginQuotaBody, { quota, classes }));
+
++describe('native Amazon Quick quota on credential cards', () => {
++  test('reads a disabled Quick credential through v8 GET and renders zero values', async () => {
++    const file = normalizeAuthFilesResponse({
++      files: [{ name: 'quick.json', provider: 'amazonquick', auth_index: '7', disabled: true }],
++    }).files[0];
++    expect(resolveAuthFileQuotaType(file, 'all')).toBe('plugin');
++    expect(resolveAuthFileQuotaType(file, 'amazonquick')).toBe('plugin');
++    expect(resolveAuthFileQuotaType(file, 'plugin')).toBeNull();
++    expect(isPluginQuotaFile(file)).toBe(false);
++    const get = spyOn(apiClient, 'get').mockResolvedValue({
++      subscription: { plan: 'Free Trial' },
++      summary: [{ key: 'monthly', label: 'Monthly used', value: 0, unit: 'credits' }],
++      groups: [
++        {
++          displayName: 'Credits',
++          buckets: [
++            { window: 'Monthly', description: '0 / 600 credits', remainingFraction: 1 },
++            { window: 'Session', description: '100 / 100 credits', remainingFraction: 0 },
++          ],
++        },
++      ],
++    });
++    const post = spyOn(apiClient, 'post').mockRejectedValue(new Error('unexpected plugin call'));
++    try {
++      const data = await fetchPluginQuota(file, i18n.t);
++      expect(get).toHaveBeenCalledWith('/credentials/quota', { params: { auth_index: '7' } });
++      expect(post).not.toHaveBeenCalled();
++      expect(data.groups[0].buckets.map((bucket) => bucket.remainingFraction)).toEqual([1, 0]);
++      const markup = renderQuota({ status: 'success', ...data });
++      expect(markup).toContain('Free Trial');
++      expect(markup).toContain('0 credits');
++      expect(markup).toContain('100 / 100 credits');
++    } finally {
++      get.mockRestore();
++      post.mockRestore();
++    }
++  });
++});
++
+ describe('generic plugin quota', () => {
+   let list: Mock<typeof pluginsApi.list>;
+   beforeEach(() => {
