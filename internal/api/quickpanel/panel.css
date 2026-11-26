@@ -61,3 +61,19 @@ caption { text-align: left; padding-block: .35rem; }
 th, td { padding: .5rem .6rem; border-bottom: 1px solid var(--border); text-align: left; overflow-wrap: anywhere; }
 #login-step { border-top: 1px solid var(--border); padding-top: .85rem; }
 #quota-result { border-top: 1px solid var(--border); padding-top: .85rem; overflow-wrap: anywhere; }
+.pager { display: flex; align-items: center; gap: .85rem; margin-top: .35rem; }
+.pager span { color: var(--muted); font-size: .9rem; }
+.hint { color: var(--muted); font-size: .9rem; margin: 0; overflow-wrap: anywhere; }
+.hint[data-error=true] { color: var(--error); }
+.quota-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .85rem; margin-top: .85rem; }
+.quota-card { border: 1px solid var(--border); border-radius: .6rem; padding: .75rem .85rem; background: var(--page); }
+.quota-card.empty { color: var(--muted); font-size: .9rem; }
+.quota-card h3 { font-size: .96rem; margin: 0 0 .2rem; overflow-wrap: anywhere; }
+.quota-card .plan { color: var(--muted); font-size: .84rem; margin: 0 0 .55rem; }
+.meter { margin-bottom: .55rem; }
+.meter:last-child { margin-bottom: 0; }
+.meter-label { display: flex; justify-content: space-between; gap: .5rem; font-size: .82rem; margin-bottom: .22rem; }
+.bar { height: .55rem; border-radius: .3rem; background: var(--notice); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: .3rem; background: var(--accent); transition: width .3s ease; }
+.bar-fill[data-level=warn] { background: #d98a00; }
+.bar-fill[data-level=low] { background: var(--error); }

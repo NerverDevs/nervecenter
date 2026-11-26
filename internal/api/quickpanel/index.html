@@ -34,6 +34,7 @@
           <a href="#batch-import">批量导入</a>
           <a href="#proxies">代理池</a>
           <a href="#accounts">账号与额度</a>
+          <a href="#quota-overview">额度总览</a>
         </nav>
         <button id="lock" type="button">锁定面板</button>
       </div>
@@ -68,7 +69,10 @@
           <h2 id="import-title">批量导入账号</h2>
           <p>支持单条 JSON、数组或 <code>{"accounts":[…]}</code>，最多 100 条。不会覆盖已有账号。</p>
           <form id="account-import">
-            <label for="account-json">账号 JSON</label>
+            <label for="account-files">选择账号文件（可多选 .json）</label>
+            <input id="account-files" type="file" accept=".json,application/json" multiple>
+            <p id="import-files-hint" class="hint" hidden></p>
+            <label for="account-json">账号 JSON（可直接粘贴，或由上方所选文件自动填入）</label>
             <textarea id="account-json" rows="5" required autocomplete="off" spellcheck="false"></textarea>
             <label for="import-mode">账号代理</label>
             <select id="import-mode">
@@ -112,15 +116,28 @@
               <tbody id="pool-rows"></tbody>
             </table>
           </div>
+          <div class="pager" id="pool-pager" hidden>
+            <button id="pool-prev" type="button">上一页</button>
+            <span id="pool-page" role="status"></span>
+            <button id="pool-next" type="button">下一页</button>
+          </div>
         </section>
         <section id="accounts" aria-labelledby="accounts-title">
           <h2 id="accounts-title">账号与额度</h2>
+          <div class="row">
+            <button id="quota-all" type="button">查询全部额度</button>
+          </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="账号列表">
             <table>
               <caption id="account-summary">Quick 账号</caption>
-              <thead><tr><th scope="col">账号文件</th><th scope="col">当前账号代理</th></tr></thead>
+              <thead><tr><th scope="col">账号文件</th><th scope="col">当前账号代理</th><th scope="col">额度</th></tr></thead>
               <tbody id="account-rows"></tbody>
             </table>
+          </div>
+          <div class="pager" id="account-pager" hidden>
+            <button id="account-prev" type="button">上一页</button>
+            <span id="account-page" role="status"></span>
+            <button id="account-next" type="button">下一页</button>
           </div>
           <form id="assignment">
             <label for="account">选择账号</label>
@@ -146,6 +163,20 @@
           <div id="quota-result" hidden>
             <h3>只读额度</h3>
             <ul id="quota-details"></ul>
+          </div>
+        </section>
+        <section id="quota-overview" aria-labelledby="quota-overview-title">
+          <h2 id="quota-overview-title">额度总览</h2>
+          <p>每个账号的可用配额进度条，数据来自上游只读额度接口，不刷新凭据。</p>
+          <div class="row">
+            <button id="quota-refresh-all" type="button" class="primary">刷新全部额度</button>
+            <span id="quota-progress" role="status"></span>
+          </div>
+          <div id="quota-cards" class="quota-cards"></div>
+          <div class="pager" id="quota-pager" hidden>
+            <button id="quota-prev" type="button">上一页</button>
+            <span id="quota-page" role="status"></span>
+            <button id="quota-next" type="button">下一页</button>
           </div>
         </section>
       </fieldset>

@@ -1,6 +1,8 @@
 package amazonquick
 
 import (
+	"context"
+	"errors"
 	"strings"
 
 	"github.com/MoeForge/moego/json"
@@ -24,6 +26,14 @@ type msgItem struct {
 	block string
 }
 
+// imageRef is an inline image pulled from the request, uploaded as an Amazon
+// Quick attachment so the backing model can read it.
+type imageRef struct {
+	name     string
+	mimeType string
+	data     []byte
+}
+
 // composeInput carries the raw pieces of a turn before it is fitted.
 type composeInput struct {
 	model          string
@@ -37,6 +47,7 @@ type composeInput struct {
 	name           string
 	parallel       bool
 	toolsActive    bool
+	images         []imageRef
 }
 
 func (c composeInput) keys() []string {
@@ -113,6 +124,34 @@ func longestFit(text string, fits func(string) bool) string {
 func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, upload attachmentUploader) (turnInput, error) {
 	limit := cfg.maxFrameBytes
 
+	// Upload inline images as attachments (up to 10) so the backing model can
+	// read them; only a small descriptor rides in the frame. Failures are
+	// skipped so a single bad image never fails the whole turn.
+	var imageAtts []any
+	if cfg.attachments && upload != nil {
+		for i, img := range ci.images {
+			if i >= 10 {
+				break
+			}
+			desc, err := upload(img.name, img.mimeType, img.data)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return turnInput{}, err
+				}
+				continue
+			}
+			if desc != nil {
+				imageAtts = append(imageAtts, desc)
+			}
+		}
+	}
+	withImages := func(atts []any) []any {
+		if len(imageAtts) == 0 {
+			return atts
+		}
+		return append(append([]any{}, imageAtts...), atts...)
+	}
+
 	fresh := ci.items
 	if plan.freshFrom > 0 && plan.freshFrom <= len(ci.items) {
 		fresh = ci.items[plan.freshFrom:]
@@ -147,12 +186,12 @@ func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, up
 	}
 
 	size := func(systemPrompt, prompt string, atts []any) int {
-		in := turnInput{prompt: prompt, systemPrompt: systemPrompt, model: ci.model, threadID: plan.threadID, thinkingEffort: ci.thinkingEffort, webSearch: ci.webSearch, attachments: atts}
+		in := turnInput{prompt: prompt, systemPrompt: systemPrompt, model: ci.model, threadID: plan.threadID, thinkingEffort: ci.thinkingEffort, webSearch: ci.webSearch, attachments: withImages(atts)}
 		raw, _ := json.Marshal(userMessageFrame(sess, cfg, in))
 		return len(raw)
 	}
 	done := func(systemPrompt, prompt string, atts []any) turnInput {
-		return turnInput{prompt: prompt, systemPrompt: systemPrompt, model: ci.model, threadID: plan.threadID, thinkingEffort: ci.thinkingEffort, webSearch: ci.webSearch, attachments: atts}
+		return turnInput{prompt: prompt, systemPrompt: systemPrompt, model: ci.model, threadID: plan.threadID, thinkingEffort: ci.thinkingEffort, webSearch: ci.webSearch, attachments: withImages(atts)}
 	}
 
 	systemPrompt := buildSystem(toolDetail)

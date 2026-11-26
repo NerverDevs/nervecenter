@@ -2,6 +2,7 @@ package amazonquick
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"strings"
@@ -91,8 +92,46 @@ func (e *upstreamError) IsRequestScoped() bool {
 
 func (e *upstreamError) IsStreamTruncated() bool { return e.kind == "truncated" }
 
-// contentText flattens an OpenAI message content (string or content parts).
-func contentText(raw json.RawMessage) (string, bool) {
+// imageExt maps the inline image MIME types Amazon Quick accepts as attachments
+// to a file extension. Other media (remote images, audio, files) become short
+// text markers instead of being uploaded.
+var imageExt = map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+
+// imagePartURL extracts the URL from an OpenAI image_url content part.
+func imagePartURL(part map[string]any) string {
+	switch v := part["image_url"].(type) {
+	case string:
+		return v
+	case map[string]any:
+		if u, ok := v["url"].(string); ok {
+			return u
+		}
+	}
+	return ""
+}
+
+// parseDataImage parses a data:image/...;base64,<data> URL into its MIME type
+// and base64 payload.
+func parseDataImage(raw string) (mimeType, b64 string, ok bool) {
+	if !strings.HasPrefix(strings.ToLower(raw), "data:image/") {
+		return "", "", false
+	}
+	semi := strings.IndexByte(raw, ';')
+	comma := strings.IndexByte(raw, ',')
+	if semi < 0 || comma < 0 || comma < semi {
+		return "", "", false
+	}
+	if !strings.HasPrefix(strings.ToLower(raw[semi:comma]), ";base64") {
+		return "", "", false
+	}
+	return strings.ToLower(raw[len("data:"):semi]), raw[comma+1:], true
+}
+
+// contentText flattens an OpenAI message content (string or content parts). When
+// images is non-nil, inline data:image attachments are collected into it and
+// named in the text so the upstream (Claude Opus behind Amazon Quick) can read
+// them as uploaded files; other non-text parts become short markers.
+func contentText(raw json.RawMessage, images *[]imageRef) (string, bool) {
 	if len(raw) == 0 {
 		return "", true
 	}
@@ -100,28 +139,44 @@ func contentText(raw json.RawMessage) (string, bool) {
 	if json.Unmarshal(raw, &s) == nil {
 		return s, true
 	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+	var parts []map[string]any
+	if json.Unmarshal(raw, &parts) != nil {
+		return "", false
 	}
-	if json.Unmarshal(raw, &parts) == nil {
-		var b strings.Builder
-		for _, p := range parts {
-			switch p.Type {
-			case "text", "input_text", "output_text":
-			default:
-				return "", false
+	var b strings.Builder
+	for _, part := range parts {
+		typ, _ := part["type"].(string)
+		switch typ {
+		case "text", "input_text", "output_text":
+			if t, ok := part["text"].(string); ok {
+				b.WriteString(t)
 			}
-			if p.Text != "" {
-				if b.Len() > 0 {
-					b.WriteString("\n")
+		case "image_url":
+			url := imagePartURL(part)
+			if mimeType, data64, ok := parseDataImage(url); ok && images != nil && imageExt[mimeType] != "" {
+				if data, err := base64.StdEncoding.DecodeString(data64); err == nil && len(data) > 0 {
+					name := "image_" + itoa(len(*images)+1) + "." + imageExt[mimeType]
+					*images = append(*images, imageRef{name: name, mimeType: mimeType, data: data})
+					b.WriteString("[image: attached file " + name + "]")
+					continue
 				}
-				b.WriteString(p.Text)
+			}
+			if url != "" && !strings.HasPrefix(strings.ToLower(url), "data:") {
+				b.WriteString("[image: " + url + "]")
+			} else {
+				b.WriteString("[image]")
+			}
+		case "input_audio":
+			b.WriteString("[audio]")
+		case "file":
+			b.WriteString("[file]")
+		default:
+			if t, ok := part["text"].(string); ok {
+				b.WriteString(t)
 			}
 		}
-		return b.String(), true
 	}
-	return "", false
+	return b.String(), true
 }
 
 // quickMode maps a requested model name to an Amazon Quick agent mode.
@@ -199,12 +254,17 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 
 	var systems []string
 	var items []msgItem
+	var images []imageRef
 	for _, m := range req.Messages {
-		text, supported := contentText(m.Content)
+		role := strings.ToLower(m.Role)
+		var imgs *[]imageRef
+		if role == "user" || role == "tool" {
+			imgs = &images
+		}
+		text, supported := contentText(m.Content, imgs)
 		if !supported {
 			return composeInput{}, coreauth.NewRequestScopedError("Amazon Quick supports text message content only", http.StatusBadRequest)
 		}
-		role := strings.ToLower(m.Role)
 		switch role {
 		case "system", "developer":
 			if strings.TrimSpace(text) != "" {
@@ -297,6 +357,7 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 		toolsActive:    toolsActive,
 		thinkingEffort: resolveThinkingEffort(reqEffort, quick),
 		webSearch:      webSearch,
+		images:         images,
 	}, nil
 }
 

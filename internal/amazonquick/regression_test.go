@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -97,7 +98,6 @@ func TestAmazonQuickRejectsUnsupportedRequestsBeforeDialing(t *testing.T) {
 		wantStatus         int
 	}{
 		{name: "compact", payload: quickUserTurn, alt: "responses/compact", wantStatus: http.StatusNotImplemented},
-		{name: "image", payload: `{"messages":[{"role":"user","content":[{"type":"text","text":"describe this"},{"type":"image_url","image_url":{"url":"https://example.test/image"}}]}]}`, wantStatus: http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := clipexec.Request{Model: "smart", Payload: []byte(tc.payload)}
@@ -111,6 +111,50 @@ func TestAmazonQuickRejectsUnsupportedRequestsBeforeDialing(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAmazonQuickCollectsInlineImagesAsAttachments(t *testing.T) {
+	png := base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+	payload := `{"messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + png + `"}}]}]}`
+	var req openaiChatRequest
+	if err := json.Unmarshal([]byte(payload), &req); err != nil {
+		t.Fatal(err)
+	}
+	ci, err := buildComposeInput(req, "")
+	if err != nil {
+		t.Fatalf("buildComposeInput error: %v", err)
+	}
+	if len(ci.images) != 1 {
+		t.Fatalf("images = %d, want 1", len(ci.images))
+	}
+	if ci.images[0].name != "image_1.png" || ci.images[0].mimeType != "image/png" || len(ci.images[0].data) != 8 {
+		t.Fatalf("unexpected image ref %+v", ci.images[0])
+	}
+	if len(ci.items) != 1 || !strings.Contains(ci.items[0].block, "[image: attached file image_1.png]") {
+		t.Fatalf("message block missing image marker: %q", ci.items[0].block)
+	}
+}
+
+func TestAmazonQuickRemoteImageBecomesMarkerNotError(t *testing.T) {
+	payload := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.test/x.png"}}]}]}`
+	var req openaiChatRequest
+	if err := json.Unmarshal([]byte(payload), &req); err != nil {
+		t.Fatal(err)
+	}
+	ci, err := buildComposeInput(req, "")
+	if err != nil {
+		t.Fatalf("remote image should not error, got %v", err)
+	}
+	if len(ci.images) != 0 {
+		t.Fatalf("remote image must not be collected, images = %d", len(ci.images))
+	}
+	if len(ci.items) != 1 || !strings.Contains(ci.items[0].block, "[image: https://example.test/x.png]") {
+		block := ""
+		if len(ci.items) > 0 {
+			block = ci.items[0].block
+		}
+		t.Fatalf("message block = %q, want remote image marker", block)
 	}
 }
 

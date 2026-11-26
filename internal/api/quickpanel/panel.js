@@ -10,6 +10,14 @@
   let login = null;
   let busy = false;
   let probe = null;
+  const PAGE_SIZE = 20;
+  let poolData = { proxies: [], total: 0, ready: 0, settings: { auto_assign: false } };
+  let accountData = { accounts: [] };
+  let poolPage = 1;
+  let accountPage = 1;
+  let quotaPage = 1;
+  const quotaByIndex = new Map();
+  const quotaDataByIndex = new Map();
 
   function message(id, text, error = false) {
     const node = el(id);
@@ -73,31 +81,212 @@
     select.value = entries.some(([value]) => value === selected) ? selected : "";
   }
 
+  const POOL_STATUS = { ready: "可用", unreachable: "不可达", untested: "未测活" };
+
   function showPool(data) {
-    const statuses = { ready: "可用", unreachable: "不可达", untested: "未测活" };
-    el("pool-summary").textContent = `${data.total} 个代理 · ${data.ready} 个可用`;
-    el("pool-rows").replaceChildren();
+    poolData = data;
+    poolPage = 1;
     const ready = [];
     data.proxies.forEach((item, index) => {
-      const label = `${index + 1}. ${item.url}`;
-      const latency = item.status === "ready" ? `${item.latency_ms ?? 0} ms` : "—";
-      row("pool-rows", label, statuses[item.status] || "未知", latency, item.last_tested || "—");
-      if (item.status === "ready" && item.id) ready.push([item.id, label]);
+      if (item.status === "ready" && item.id) ready.push([item.id, `${index + 1}. ${item.url}`]);
     });
     options("pool-choice", "请选择", ready);
     if (data.settings) el("auto-assign").checked = data.settings.auto_assign;
+    renderPoolPage();
+  }
+
+  function renderPoolPage() {
+    el("pool-summary").textContent = `${poolData.total} 个代理 · ${poolData.ready} 个可用`;
+    el("pool-rows").replaceChildren();
+    const pages = Math.max(1, Math.ceil(poolData.proxies.length / PAGE_SIZE));
+    if (poolPage > pages) poolPage = pages;
+    const start = (poolPage - 1) * PAGE_SIZE;
+    poolData.proxies.slice(start, start + PAGE_SIZE).forEach((item, offset) => {
+      const index = start + offset;
+      const latency = item.status === "ready" ? `${item.latency_ms ?? 0} ms` : "—";
+      row("pool-rows", `${index + 1}. ${item.url}`, POOL_STATUS[item.status] || "未知", latency, item.last_tested || "—");
+    });
+    renderPager("pool", poolData.proxies.length, poolPage, pages);
   }
 
   function showAccounts(data) {
-    el("account-rows").replaceChildren();
-    el("account-summary").textContent = `${data.accounts.length} 个 Quick 账号`;
-    const entries = data.accounts.map((account) => {
-      const name = account.file || account.auth_index;
-      row("account-rows", name, account.proxy_url || "继承全局设置");
-      return [account.auth_index, name];
-    });
+    accountData = data;
+    accountPage = 1;
+    quotaPage = 1;
+    const valid = new Set(data.accounts.map((account) => account.auth_index));
+    for (const index of [...quotaByIndex.keys()]) if (!valid.has(index)) quotaByIndex.delete(index);
+    for (const index of [...quotaDataByIndex.keys()]) if (!valid.has(index)) quotaDataByIndex.delete(index);
+    const entries = data.accounts.map((account) => [account.auth_index, account.file || account.auth_index]);
     options("account", "请选择", entries);
     options("login-account", "添加新账号", entries);
+    renderAccountPage();
+    renderQuotaCards();
+  }
+
+  function renderAccountPage() {
+    el("account-summary").textContent = `${accountData.accounts.length} 个 Quick 账号`;
+    el("account-rows").replaceChildren();
+    const pages = Math.max(1, Math.ceil(accountData.accounts.length / PAGE_SIZE));
+    if (accountPage > pages) accountPage = pages;
+    const start = (accountPage - 1) * PAGE_SIZE;
+    accountData.accounts.slice(start, start + PAGE_SIZE).forEach((account) => {
+      row("account-rows", account.file || account.auth_index, account.proxy_url || "继承全局设置",
+        quotaByIndex.get(account.auth_index) || "未查询");
+    });
+    renderPager("account", accountData.accounts.length, accountPage, pages);
+  }
+
+  function renderPager(prefix, total, page, pages) {
+    const pager = el(prefix + "-pager");
+    if (total <= PAGE_SIZE) { pager.hidden = true; return; }
+    pager.hidden = false;
+    el(prefix + "-page").textContent = `第 ${page} / ${pages} 页 · 共 ${total} 条`;
+    el(prefix + "-prev").disabled = page <= 1;
+    el(prefix + "-next").disabled = page >= pages;
+  }
+
+  function formatQuotaShort(data) {
+    const plan = data.subscription?.plan || data.subscription?.tierName || "";
+    const map = {};
+    for (const metric of data.summary || []) map[metric.key] = metric.value;
+    const parts = [];
+    if (map.monthly != null && map.monthly_limit != null) parts.push(`月 ${map.monthly}/${map.monthly_limit}`);
+    if (map.session != null && map.session_limit != null) parts.push(`会话 ${map.session}/${map.session_limit}`);
+    if (!parts.length) {
+      for (const group of data.groups || []) {
+        for (const bucket of group.buckets || []) {
+          if (typeof bucket.remainingFraction === "number") {
+            parts.push(`${bucket.window} 剩 ${Number((bucket.remainingFraction * 100).toFixed(0))}%`);
+          }
+        }
+      }
+    }
+    const detail = parts.join(" · ");
+    return plan ? (detail ? `${plan}｜${detail}` : plan) : (detail || "无额度详情");
+  }
+
+  function metersFromQuota(data) {
+    const meters = [];
+    const map = {};
+    for (const metric of data.summary || []) map[metric.key] = metric.value;
+    const pair = (label, used, limit) => {
+      if (used == null || limit == null || limit <= 0) return;
+      const remaining = Math.max(0, Math.min(1, (limit - used) / limit));
+      meters.push({ label, text: `${used} / ${limit}`, remaining });
+    };
+    pair("月度", map.monthly, map.monthly_limit);
+    pair("会话", map.session, map.session_limit);
+    if (!meters.length) {
+      for (const group of data.groups || []) {
+        for (const bucket of group.buckets || []) {
+          if (typeof bucket.remainingFraction === "number") {
+            meters.push({
+              label: `${group.displayName} · ${bucket.window}`,
+              text: bucket.description || "",
+              remaining: Math.max(0, Math.min(1, bucket.remainingFraction)),
+            });
+          }
+        }
+      }
+    }
+    return meters;
+  }
+
+  function quotaCard(account) {
+    const card = document.createElement("article");
+    card.className = "quota-card";
+    const title = document.createElement("h3");
+    title.textContent = account.file || account.auth_index;
+    card.append(title);
+    const data = quotaDataByIndex.get(account.auth_index);
+    const note = document.createElement("p");
+    note.className = "plan";
+    if (!data) {
+      note.textContent = "未查询";
+      card.append(note);
+      return card;
+    }
+    if (data.error) {
+      note.textContent = "查询失败";
+      card.append(note);
+      return card;
+    }
+    note.textContent = data.subscription?.plan || data.subscription?.tierName || "（无套餐信息）";
+    card.append(note);
+    const meters = metersFromQuota(data);
+    if (!meters.length) {
+      const empty = document.createElement("p");
+      empty.className = "plan";
+      empty.textContent = "无额度详情";
+      card.append(empty);
+      return card;
+    }
+    for (const meter of meters) {
+      const pct = Math.round(meter.remaining * 100);
+      const wrap = document.createElement("div");
+      wrap.className = "meter";
+      const labelRow = document.createElement("div");
+      labelRow.className = "meter-label";
+      const left = document.createElement("span");
+      left.textContent = meter.label;
+      const right = document.createElement("span");
+      right.textContent = `${meter.text}${meter.text ? " · " : ""}剩 ${pct}%`;
+      labelRow.append(left, right);
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      const fill = document.createElement("div");
+      fill.className = "bar-fill";
+      fill.style.width = `${pct}%`;
+      fill.dataset.level = pct <= 20 ? "low" : pct <= 50 ? "warn" : "ok";
+      bar.append(fill);
+      wrap.append(labelRow, bar);
+      card.append(wrap);
+    }
+    return card;
+  }
+
+  function renderQuotaCards() {
+    const container = el("quota-cards");
+    container.replaceChildren();
+    const accounts = accountData.accounts;
+    if (!accounts.length) {
+      const empty = document.createElement("p");
+      empty.className = "quota-card empty";
+      empty.textContent = "暂无账号。";
+      container.append(empty);
+      renderPager("quota", 0, 1, 1);
+      return;
+    }
+    const pages = Math.max(1, Math.ceil(accounts.length / PAGE_SIZE));
+    if (quotaPage > pages) quotaPage = pages;
+    const start = (quotaPage - 1) * PAGE_SIZE;
+    for (const account of accounts.slice(start, start + PAGE_SIZE)) container.append(quotaCard(account));
+    renderPager("quota", accounts.length, quotaPage, pages);
+  }
+
+  async function loadAllQuota() {
+    const accounts = accountData.accounts;
+    if (!accounts.length) throw new Error("暂无账号。");
+    let done = 0;
+    let failed = 0;
+    for (const account of accounts) {
+      try {
+        const data = await request(`/credentials/quota?auth_index=${encodeURIComponent(account.auth_index)}`);
+        quotaDataByIndex.set(account.auth_index, data);
+        quotaByIndex.set(account.auth_index, formatQuotaShort(data));
+      } catch {
+        failed++;
+        quotaDataByIndex.set(account.auth_index, { error: true });
+        quotaByIndex.set(account.auth_index, "查询失败");
+      }
+      done++;
+      renderAccountPage();
+      renderQuotaCards();
+      el("quota-progress").textContent = `${done} / ${accounts.length}`;
+      message("status", `正在查询额度… ${done} / ${accounts.length}`);
+    }
+    el("quota-progress").textContent = `完成：成功 ${accounts.length - failed}${failed ? ` · 失败 ${failed}` : ""}`;
+    message("status", `额度查询完成：成功 ${accounts.length - failed} 个${failed ? `，失败 ${failed} 个` : ""}。`, failed > 0);
   }
 
   async function refresh() {
@@ -156,7 +345,14 @@
     key = "";
     clearLogin();
     clearQuota();
+    quotaByIndex.clear();
+    quotaDataByIndex.clear();
+    poolPage = 1;
+    accountPage = 1;
+    quotaPage = 1;
     for (const form of document.forms) form.reset();
+    fileHint("");
+    el("quota-progress").textContent = "";
     el("replace").checked = false;
     showPool({ proxies: [], total: 0, ready: 0, settings: { auto_assign: false } });
     showAccounts({ accounts: [] });
@@ -247,11 +443,46 @@
   el("assign-mode").addEventListener("change", updateModes);
   el("account").addEventListener("change", clearQuota);
 
+  el("pool-prev").addEventListener("click", () => { if (poolPage > 1) { poolPage--; renderPoolPage(); } });
+  el("pool-next").addEventListener("click", () => { poolPage++; renderPoolPage(); });
+  el("account-prev").addEventListener("click", () => { if (accountPage > 1) { accountPage--; renderAccountPage(); } });
+  el("account-next").addEventListener("click", () => { accountPage++; renderAccountPage(); });
+  el("quota-prev").addEventListener("click", () => { if (quotaPage > 1) { quotaPage--; renderQuotaCards(); } });
+  el("quota-next").addEventListener("click", () => { quotaPage++; renderQuotaCards(); });
+
+  function fileHint(text, error = false) {
+    const hint = el("import-files-hint");
+    hint.textContent = text;
+    hint.dataset.error = String(error);
+    hint.hidden = !text;
+  }
+  el("account-files").addEventListener("change", async () => {
+    const files = [...el("account-files").files];
+    if (!files.length) return;
+    try {
+      const merged = [];
+      for (const file of files) {
+        const parsed = JSON.parse(await file.text());
+        if (Array.isArray(parsed)) merged.push(...parsed);
+        else if (parsed && Array.isArray(parsed.accounts)) merged.push(...parsed.accounts);
+        else if (parsed && typeof parsed === "object") merged.push(parsed);
+        else throw new Error(`${file.name} 不是有效的账号 JSON。`);
+      }
+      el("account-json").value = JSON.stringify(merged, null, 2);
+      fileHint(`已从 ${files.length} 个文件载入 ${merged.length} 个账号，请在下方检查后点击“导入账号”。`);
+    } catch (error) {
+      fileHint(error instanceof SyntaxError ? "选择的文件中有无法解析的 JSON。" : error.message, true);
+    } finally {
+      el("account-files").value = "";
+    }
+  });
+
   submit("account-import", "status", "正在导入账号…", async () => {
     const body = { text: el("account-json").value, proxy_mode: el("import-mode").value };
     if (body.proxy_mode === "manual") body.proxy_url = el("import-proxy").value.trim();
     const data = await request("/oauth/import" + quick, "POST", body);
     el("account-json").value = el("import-proxy").value = "";
+    fileHint("");
     const failures = data.failed || [];
     const details = failures.map(({ account, error }) => `第 ${account} 条：${error}`).join("；");
     await refreshAfter(`已保存 ${data.imported} 个账号。${details ? `有 ${failures.length} 条未完整导入：${details}` : ""}`, failures.length > 0);
@@ -351,6 +582,10 @@
     const account = el("account").value;
     if (!account) throw new Error("请先选择账号。");
     const data = await request(`/credentials/quota?auth_index=${encodeURIComponent(account)}`);
+    quotaDataByIndex.set(account, data);
+    quotaByIndex.set(account, formatQuotaShort(data));
+    renderAccountPage();
+    renderQuotaCards();
     const plan = data.subscription?.plan || data.subscription?.tierName;
     const lines = plan ? [`套餐：${plan}`] : [];
     for (const metric of data.summary || []) lines.push(`${metric.label || metric.key}：${metric.value}${metric.unit ? ` ${metric.unit}` : ""}`);
@@ -369,4 +604,7 @@
     el("quota-result").hidden = false;
     message("status", "已读取额度，未刷新凭据。");
   });
+
+  button("quota-all", "正在查询全部额度…", loadAllQuota);
+  button("quota-refresh-all", "正在刷新全部额度…", loadAllQuota);
 })();
