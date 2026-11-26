@@ -319,13 +319,47 @@ func (s *turnState) handleFrame(frame string, onEvent func(streamEvent)) (bool, 
 			if code == "" {
 				code, _ = p["code"].(string)
 			}
-			return false, upstreamTurnError(code)
+			ue := upstreamTurnError(code)
+			if ue.msg == "Amazon Quick rejected the turn" {
+				ue.msg += " [" + failureDetail(env.Type, code, p) + "]"
+			}
+			return false, ue
 		}
 		if terminalTypes[env.Type] {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// failureDetail renders the real upstream failure (frame type, error code and
+// any reason text or raw payload) so a generic "rejected the turn" can be
+// diagnosed from the logs instead of hiding why Amazon Quick refused.
+func failureDetail(failType, code string, p map[string]any) string {
+	parts := []string{"type=" + failType}
+	if code != "" {
+		parts = append(parts, "code="+code)
+	}
+	if reason := strings.TrimSpace(firstString(p, "message", "errorMessage", "reason", "error", "detail", "errorType", "status")); reason != "" {
+		parts = append(parts, "reason="+clampStr(reason, 300))
+	} else if nested, ok := p["error"].(map[string]any); ok {
+		if reason := strings.TrimSpace(firstString(nested, "message", "reason", "code", "type")); reason != "" {
+			parts = append(parts, "reason="+clampStr(reason, 300))
+		}
+	}
+	if len(parts) == 1 && len(p) > 0 {
+		if raw, err := json.Marshal(p); err == nil && len(raw) > 2 {
+			parts = append(parts, "payload="+clampStr(string(raw), 300))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func clampStr(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
 }
 
 func upstreamTurnError(code string) *upstreamError {
