@@ -48,6 +48,7 @@ type composeInput struct {
 	parallel       bool
 	toolsActive    bool
 	images         []imageRef
+	hasAudio       bool
 }
 
 func (c composeInput) keys() []string {

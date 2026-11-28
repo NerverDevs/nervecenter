@@ -105,9 +105,10 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 	}
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, ProviderKey, p.model, ProviderKey, "payload", originalRequest(req, opts), req, opts, a))
 	plan := planFor(matched)
+	audioMode := p.compose.hasAudio
 	sawOutput := false
 	var emit func(streamEvent)
-	if onEvent != nil {
+	if onEvent != nil && !audioMode {
 		emit = func(ev streamEvent) {
 			sawOutput = true
 			onEvent(ev)
@@ -159,6 +160,15 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		}
 		return chatResult{}, err
 	}
+	// Amazon Quick transcribes audio as an async task, so the first turn only
+	// acknowledges it. Poll the same thread until the transcription is ready and
+	// return that text, then hand it to a streaming caller as one delta.
+	if audioMode {
+		res = e.awaitTranscription(ctx, p, thread, res)
+		if onEvent != nil && strings.TrimSpace(res.text) != "" {
+			onEvent(streamEvent{kind: "text", text: res.text})
+		}
+	}
 	if strings.TrimSpace(res.text) == "" {
 		if matched != nil {
 			e.threads.drop(matched.id)
@@ -182,6 +192,43 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		e.threads.drop(matched.id)
 	}
 	return res, nil
+}
+
+// awaitTranscription polls the same thread until Amazon Quick's background audio
+// transcription completes, so an audio turn returns the transcript instead of a
+// "working on it" acknowledgement. Falls back to the first response on timeout.
+func (e *Executor) awaitTranscription(ctx context.Context, p preparedRequest, thread string, first chatResult) chatResult {
+	const (
+		polls = 5
+		wait  = 7 * time.Second
+	)
+	for i := 0; i < polls; i++ {
+		select {
+		case <-ctx.Done():
+			return first
+		case <-time.After(wait):
+		}
+		in := turnInput{
+			prompt:         "The audio transcription task should be finished now. Output ONLY the full verbatim transcription of the audio I sent, with no preamble or commentary. If it is still processing, reply with exactly STILL_PROCESSING and nothing else.",
+			model:          p.compose.model,
+			threadID:       thread,
+			thinkingEffort: p.compose.thinkingEffort,
+		}
+		body, _, errFinalize := finalizeTurn(ctx, p.session, p.config, in)
+		if errFinalize != nil {
+			continue
+		}
+		res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, nil)
+		if errChat != nil {
+			continue
+		}
+		text := strings.TrimSpace(res.text)
+		if text == "" || strings.Contains(text, "STILL_PROCESSING") {
+			continue
+		}
+		return res
+	}
+	return first
 }
 
 func originalRequest(req clipexec.Request, opts clipexec.Options) []byte {

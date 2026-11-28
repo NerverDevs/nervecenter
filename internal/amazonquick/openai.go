@@ -468,6 +468,13 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 	if req.WebSearchEnabled != nil {
 		webSearch = *req.WebSearchEnabled
 	}
+	hasAudio := false
+	for _, media := range images {
+		if strings.HasPrefix(media.mimeType, "audio/") {
+			hasAudio = true
+			break
+		}
+	}
 
 	return composeInput{
 		model:          quick,
@@ -482,6 +489,7 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 		thinkingEffort: resolveThinkingEffort(reqEffort, quick),
 		webSearch:      webSearch,
 		images:         images,
+		hasAudio:       hasAudio,
 	}, nil
 }
 
