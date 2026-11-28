@@ -113,7 +113,16 @@ func imagePartURL(part map[string]any) string {
 // parseDataImage parses a data:image/...;base64,<data> URL into its MIME type
 // and base64 payload.
 func parseDataImage(raw string) (mimeType, b64 string, ok bool) {
-	if !strings.HasPrefix(strings.ToLower(raw), "data:image/") {
+	mimeType, b64, ok = parseDataURL(raw)
+	if !ok || !strings.HasPrefix(mimeType, "image/") {
+		return "", "", false
+	}
+	return mimeType, b64, true
+}
+
+// parseDataURL parses any data:<mime>;base64,<data> URL.
+func parseDataURL(raw string) (mimeType, b64 string, ok bool) {
+	if !strings.HasPrefix(strings.ToLower(raw), "data:") {
 		return "", "", false
 	}
 	semi := strings.IndexByte(raw, ';')
@@ -125,6 +134,87 @@ func parseDataImage(raw string) (mimeType, b64 string, ok bool) {
 		return "", "", false
 	}
 	return strings.ToLower(raw[len("data:"):semi]), raw[comma+1:], true
+}
+
+// mediaExt returns a file extension for a MIME type, defaulting to ".bin".
+func mediaExt(mimeType string) string {
+	switch mimeType {
+	case "application/pdf":
+		return ".pdf"
+	case "text/plain":
+		return ".txt"
+	case "text/csv":
+		return ".csv"
+	case "text/markdown":
+		return ".md"
+	case "application/json":
+		return ".json"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "audio/mpeg", "audio/mp3":
+		return ".mp3"
+	case "video/mp4":
+		return ".mp4"
+	}
+	if ext := imageExt[mimeType]; ext != "" {
+		return "." + ext
+	}
+	return ".bin"
+}
+
+// collectMediaPart extracts a file/audio content part (OpenAI file.file_data
+// data URL, or input_audio {data, format}) into the attachment list and writes
+// a marker. Returns false when there is nothing usable to upload.
+func collectMediaPart(v any, kind string, images *[]imageRef, b *strings.Builder) bool {
+	if images == nil {
+		return false
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	var mimeType, data64 string
+	if fd, _ := m["file_data"].(string); fd != "" {
+		if mt, d, ok := parseDataURL(fd); ok {
+			mimeType, data64 = mt, d
+		}
+	}
+	if data64 == "" {
+		if d, _ := m["data"].(string); d != "" {
+			if mt, dd, ok := parseDataURL(d); ok {
+				mimeType, data64 = mt, dd
+			} else {
+				data64 = d
+				if f, _ := m["format"].(string); f != "" {
+					mimeType = "audio/" + strings.ToLower(f)
+				}
+			}
+		}
+	}
+	if data64 == "" {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(data64)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	name, _ := m["filename"].(string)
+	if name == "" {
+		name, _ = m["name"].(string)
+	}
+	if name == "" {
+		prefix := "file"
+		if kind == "audio" {
+			prefix = "audio"
+		}
+		name = prefix + "_" + itoa(len(*images)+1) + mediaExt(mimeType)
+	}
+	*images = append(*images, imageRef{name: name, mimeType: mimeType, data: data})
+	b.WriteString("[" + kind + ": attached file " + name + "]")
+	return true
 }
 
 // contentText flattens an OpenAI message content (string or content parts). When
@@ -167,8 +257,13 @@ func contentText(raw json.RawMessage, images *[]imageRef) (string, bool) {
 				b.WriteString("[image]")
 			}
 		case "input_audio":
+			// The Claude Opus backend has no audio modality, so uploading a WAV
+			// only confuses it; keep a marker instead.
 			b.WriteString("[audio]")
 		case "file":
+			if collectMediaPart(part["file"], "file", images, &b) {
+				continue
+			}
 			b.WriteString("[file]")
 		default:
 			if t, ok := part["text"].(string); ok {
