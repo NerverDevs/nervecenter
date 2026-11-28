@@ -162,9 +162,40 @@ func mediaExt(mimeType string) string {
 	return ".bin"
 }
 
+// allowedMediaMIME is Amazon Quick's accepted attachment content-type set (from
+// the upload-attachment validation). Uploading anything else returns 400, so
+// unsupported media (e.g. audio/wav) stays a text marker instead.
+var allowedMediaMIME = map[string]bool{
+	"application/pdf": true, "image/png": true, "image/jpeg": true,
+	"audio/mpeg": true, "audio/mp4": true, "audio/x-m4a": true,
+	"video/mp4": true, "video/quicktime": true, "video/webm": true, "video/x-matroska": true,
+	"video/x-msvideo": true, "video/x-ms-wmv": true, "video/x-m4v": true, "video/mpeg": true,
+	"text/plain": true, "text/csv": true, "text/markdown": true, "text/html": true, "text/rtf": true,
+	"text/xml": true, "text/vtt": true, "text/javascript": true, "text/x-java-source": true, "text/x-python-script": true,
+	"application/json": true, "application/yaml": true, "application/x-yaml": true, "application/zip": true,
+	"application/msword": true, "application/vnd.ms-excel": true, "application/vnd.ms-powerpoint": true,
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   true,
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         true,
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": true,
+}
+
+// audioFormatMIME maps an OpenAI input_audio format to Amazon Quick's content type.
+func audioFormatMIME(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "mp3", "mpeg", "mpga":
+		return "audio/mpeg"
+	case "m4a":
+		return "audio/x-m4a"
+	case "mp4", "m4b":
+		return "audio/mp4"
+	}
+	return "audio/" + strings.ToLower(strings.TrimSpace(format))
+}
+
 // collectMediaPart extracts a file/audio content part (OpenAI file.file_data
 // data URL, or input_audio {data, format}) into the attachment list and writes
-// a marker. Returns false when there is nothing usable to upload.
+// a marker. Returns false when there is nothing usable or the type is not one
+// Amazon Quick accepts.
 func collectMediaPart(v any, kind string, images *[]imageRef, b *strings.Builder) bool {
 	if images == nil {
 		return false
@@ -186,20 +217,17 @@ func collectMediaPart(v any, kind string, images *[]imageRef, b *strings.Builder
 			} else {
 				data64 = d
 				if f, _ := m["format"].(string); f != "" {
-					mimeType = "audio/" + strings.ToLower(f)
+					mimeType = audioFormatMIME(f)
 				}
 			}
 		}
 	}
-	if data64 == "" {
+	if data64 == "" || !allowedMediaMIME[mimeType] {
 		return false
 	}
 	data, err := base64.StdEncoding.DecodeString(data64)
 	if err != nil || len(data) == 0 {
 		return false
-	}
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
 	}
 	name, _ := m["filename"].(string)
 	if name == "" {
@@ -243,9 +271,9 @@ func contentText(raw json.RawMessage, images *[]imageRef) (string, bool) {
 			}
 		case "image_url":
 			url := imagePartURL(part)
-			if mimeType, data64, ok := parseDataImage(url); ok && images != nil && imageExt[mimeType] != "" {
+			if mimeType, data64, ok := parseDataImage(url); ok && images != nil && allowedMediaMIME[mimeType] {
 				if data, err := base64.StdEncoding.DecodeString(data64); err == nil && len(data) > 0 {
-					name := "image_" + itoa(len(*images)+1) + "." + imageExt[mimeType]
+					name := "image_" + itoa(len(*images)+1) + mediaExt(mimeType)
 					*images = append(*images, imageRef{name: name, mimeType: mimeType, data: data})
 					b.WriteString("[image: attached file " + name + "]")
 					continue
@@ -257,8 +285,9 @@ func contentText(raw json.RawMessage, images *[]imageRef) (string, bool) {
 				b.WriteString("[image]")
 			}
 		case "input_audio":
-			// The Claude Opus backend has no audio modality, so uploading a WAV
-			// only confuses it; keep a marker instead.
+			if collectMediaPart(part["input_audio"], "audio", images, &b) {
+				continue
+			}
 			b.WriteString("[audio]")
 		case "file":
 			if collectMediaPart(part["file"], "file", images, &b) {
