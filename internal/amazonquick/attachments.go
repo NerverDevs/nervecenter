@@ -131,31 +131,44 @@ func uploadAttachment(ctx context.Context, proxyURL, tenant, access, threadID, n
 	}, nil
 }
 
-// extractDeliveredPath walks the (possibly nested) qbs-event response for a path.
+// extractDeliveredPath pulls the delivered workspace path out of the qbs-event
+// files/upload response. The useful fields are nested and JSON-encoded as
+// strings (eventResponse.invokeAgentResponse is a JSON string whose body is in
+// turn a JSON string), so plain map walking misses them.
 func extractDeliveredPath(m map[string]any) string {
 	if m == nil {
 		return ""
 	}
-	if p := firstString(m, "path"); p != "" {
+	er := asMapAny(m["eventResponse"])
+	if er == nil {
+		return ""
+	}
+	iar := asMapAny(er["invokeAgentResponse"])
+	if iar == nil {
+		return ""
+	}
+	body := asMapAny(iar["body"])
+	if body == nil {
+		return ""
+	}
+	if p := firstString(body, "path", "workspace_path"); p != "" {
 		return p
 	}
-	for _, v := range m {
-		switch t := v.(type) {
-		case map[string]any:
-			if p := extractDeliveredPath(t); p != "" {
-				return p
-			}
-		case []any:
-			for _, e := range t {
-				if em, ok := e.(map[string]any); ok {
-					if p := extractDeliveredPath(em); p != "" {
-						return p
-					}
-				}
-			}
+	return ""
+}
+
+// asMapAny returns v as a map, decoding it first when it is a JSON string.
+func asMapAny(v any) map[string]any {
+	switch t := v.(type) {
+	case map[string]any:
+		return t
+	case string:
+		var mm map[string]any
+		if json.Unmarshal([]byte(t), &mm) == nil {
+			return mm
 		}
 	}
-	return ""
+	return nil
 }
 
 func attachGet(ctx context.Context, client *http.Client, endpoint, access string) (map[string]any, error) {
