@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"os"
@@ -336,5 +337,28 @@ func (s *Server) serveManagementControlPanel(c *gin.Context) {
 		}
 	}
 
+	// Serve the panel with a floating shortcut to the Amazon Quick management
+	// page injected, so operators can reach it from the main control panel.
+	if data, err := os.ReadFile(filePath); err == nil {
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", injectAmazonQuickShortcut(data))
+		return
+	}
 	c.File(filePath)
+}
+
+var amazonQuickShortcut = []byte(`<a href="/management/amazonquick" title="Amazon Quick 管理" style="position:fixed;right:18px;bottom:18px;z-index:2147483647;background:#005b56;color:#fff;padding:10px 15px;border-radius:9px;font:600 14px/1 system-ui,-apple-system,sans-serif;text-decoration:none;box-shadow:0 2px 10px rgba(0,0,0,.28)">Amazon Quick 管理 ↗</a>`)
+
+// injectAmazonQuickShortcut inserts a floating link to the Amazon Quick panel
+// just before the closing body tag, leaving the panel untouched otherwise.
+func injectAmazonQuickShortcut(html []byte) []byte {
+	idx := bytes.LastIndex(html, []byte("</body>"))
+	if idx < 0 {
+		return html
+	}
+	out := make([]byte, 0, len(html)+len(amazonQuickShortcut))
+	out = append(out, html[:idx]...)
+	out = append(out, amazonQuickShortcut...)
+	out = append(out, html[idx:]...)
+	return out
 }
