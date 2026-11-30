@@ -486,7 +486,7 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 		name:           name,
 		parallel:       parallel,
 		toolsActive:    toolsActive,
-		thinkingEffort: resolveThinkingEffort(reqEffort, quick),
+		thinkingEffort: capEffort(resolveThinkingEffort(reqEffort, quick)),
 		webSearch:      webSearch,
 		images:         images,
 		hasAudio:       hasAudio,

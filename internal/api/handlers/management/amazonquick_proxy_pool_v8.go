@@ -181,16 +181,25 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 		return
 	}
 	var input struct {
-		AutoAssign       *bool `json:"auto_assign"`
-		FirstByteDelayMs *int  `json:"first_byte_delay_ms"`
+		AutoAssign        *bool   `json:"auto_assign"`
+		FirstByteDelayMs  *int    `json:"first_byte_delay_ms"`
+		ThinkingEffortCap *string `json:"thinking_effort_cap"`
 	}
-	if err := json.Unmarshal(raw, &input); err != nil || (input.AutoAssign == nil && input.FirstByteDelayMs == nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "provide auto_assign and/or first_byte_delay_ms"})
+	if err := json.Unmarshal(raw, &input); err != nil || (input.AutoAssign == nil && input.FirstByteDelayMs == nil && input.ThinkingEffortCap == nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "provide auto_assign, first_byte_delay_ms and/or thinking_effort_cap"})
 		return
 	}
 	if input.FirstByteDelayMs != nil && (*input.FirstByteDelayMs < 0 || *input.FirstByteDelayMs > 60000) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "first_byte_delay_ms must be between 0 and 60000"})
 		return
+	}
+	if input.ThinkingEffortCap != nil {
+		switch *input.ThinkingEffortCap {
+		case "", "off", "low", "medium", "high":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "thinking_effort_cap must be one of off, low, medium, high or empty"})
+			return
+		}
 	}
 	h.quickProxyPool.mu.Lock()
 	defer h.quickProxyPool.mu.Unlock()
@@ -206,11 +215,19 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 	if input.FirstByteDelayMs != nil {
 		settings.FirstByteDelayMs = *input.FirstByteDelayMs
 	}
+	if input.ThinkingEffortCap != nil {
+		if *input.ThinkingEffortCap == "high" {
+			settings.ThinkingEffortCap = ""
+		} else {
+			settings.ThinkingEffortCap = *input.ThinkingEffortCap
+		}
+	}
 	if errSave := settings.Save(path); errSave != nil {
 		quickPoolError(c, http.StatusInternalServerError, errSave)
 		return
 	}
 	amazonquick.SetStreamOpenDelayMs(settings.FirstByteDelayMs)
+	amazonquick.SetThinkingEffortCap(settings.ThinkingEffortCap)
 	c.JSON(http.StatusOK, gin.H{"settings": settings})
 }
 

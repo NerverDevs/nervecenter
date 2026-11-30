@@ -36,6 +36,7 @@ func init() {
 func NewExecutor(cfg *config.Config) *Executor {
 	if cfg != nil {
 		loadStreamOpenDelay(cfg.AuthDir)
+		loadThinkingEffortCap(cfg.AuthDir)
 	}
 	return &Executor{cfg: cfg, threads: newThreadStore(), dialer: websocket.Dialer{EnableCompression: true}}
 }
