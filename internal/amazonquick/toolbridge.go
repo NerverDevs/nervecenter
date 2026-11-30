@@ -295,8 +295,10 @@ func buildToolBridgePrompt(defs []toolDef, mode, name string, parallel bool, det
 }
 
 // toolRefusalRetries bounds how many times a refused tool turn is retried on a
-// fresh thread before the model's answer is returned as-is.
-const toolRefusalRetries = 4
+// fresh thread before the model's answer is returned as-is. Higher values raise
+// the effective tool-call rate for adversarial clients at the cost of worst-case
+// latency on turns the model keeps refusing.
+const toolRefusalRetries = 7
 
 type parsedReply struct {
 	id, name, arguments string
