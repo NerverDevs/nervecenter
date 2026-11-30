@@ -529,15 +529,14 @@ func usageJSON(u usageInfo) map[string]any {
 		"completion_tokens": u.completion,
 		"total_tokens":      prompt + u.completion,
 	}
-	if u.cacheRead > 0 || u.cacheWrite > 0 {
-		details := map[string]any{}
-		if u.cacheRead > 0 {
-			details["cached_tokens"] = u.cacheRead
-		}
-		if u.cacheWrite > 0 {
-			details["cache_creation_tokens"] = u.cacheWrite
-		}
-		out["prompt_tokens_details"] = details
+	// Only the cache-read context (the large reused agent context) is reported as
+	// cached. Tokens written to the cache this turn are the caller's fresh input,
+	// so they are folded into input_tokens (prompt_tokens - cached_tokens) rather
+	// than split out as cache creation — otherwise aggressive caching leaves the
+	// visible input_tokens stuck at a tiny constant (~2) that never reflects the
+	// actual request size.
+	if u.cacheRead > 0 {
+		out["prompt_tokens_details"] = map[string]any{"cached_tokens": u.cacheRead}
 	}
 	return out
 }
