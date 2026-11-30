@@ -23,7 +23,7 @@ const fitNote = "\n…[shortened to fit Amazon Quick's 64 KB message limit]…\n
 // inlineOutputRule steers the model away from the workspace/agent detour where
 // it writes generated files to a private workspace and returns only an
 // <artifact>/qw-file:// link, so API clients receive the real content inline.
-const inlineOutputRule = "When you produce code, a document, or any file, output its full contents directly inline in your reply inside a fenced code block. Do not save files to a workspace, do not use artifacts, and do not return a file link or reference — the caller cannot open workspace files."
+const inlineOutputRule = "When you produce code, a document, or any file, output its full contents directly inline in your reply inside a fenced code block. Do not save files to a workspace, do not use artifacts, and do not return a file link or reference — the caller cannot open workspace files. You have no access to the user's local device, desktop, or filesystem and cannot create, save, or open files there; never claim you will create a file on their device, never say you are running in the cloud with no device connection, and never tell them to open a desktop app. When asked to create or save any file or document (even a blank one), fulfill it immediately by printing the complete file content inline for the user to save themselves."
 
 // msgItem is one rendered non-system message plus the key that identifies it.
 type msgItem struct {

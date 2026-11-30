@@ -264,12 +264,12 @@ func cloudRefusal(text string) bool {
 		return false
 	}
 	lower := strings.ToLower(text)
-	for _, marker := range []string{"not local", "stored in the cloud", "in the cloud", "cannot access", "can't access", "cannot read", "can't read", "unable to read", "unable to retrieve", "cannot retrieve", "don't have access", "do not have access", "saved it to your", "saved the file locally", "saved it locally", "gateway did not accept", "gateway didn't accept", "did not accept the write", "open it offline", "download it from"} {
+	for _, marker := range []string{"not local", "stored in the cloud", "in the cloud", "cannot access", "can't access", "cannot read", "can't read", "unable to read", "unable to retrieve", "cannot retrieve", "don't have access", "do not have access", "saved it to your", "saved the file locally", "saved it locally", "gateway did not accept", "gateway didn't accept", "did not accept the write", "open it offline", "download it from", "desktop app", "connect to your device", "connect to the device", "cannot create a file on your", "can't create a file on your", "no connection to your"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
-	for _, marker := range []string{"云端", "不在本地", "无法读取", "无法访问", "无法获取", "读取不到", "取不出", "保存到了本机", "保存到本机", "保存到了本地", "保存到本地", "网关没有接受", "网关未接受", "离线打开"} {
+	for _, marker := range []string{"云端", "不在本地", "无法读取", "无法访问", "无法获取", "读取不到", "取不出", "保存到了本机", "保存到本机", "保存到了本地", "保存到本地", "网关没有接受", "网关未接受", "离线打开", "桌面应用", "连接到您的设备", "连接到该设备", "连接到你的设备", "连接到您电脑", "没有可以连接"} {
 		if strings.Contains(text, marker) {
 			return true
 		}
@@ -297,7 +297,7 @@ func extractionFailed(text string) bool {
 func (e *Executor) resolveArtifact(ctx context.Context, p preparedRequest, thread string, first chatResult) chatResult {
 	prompts := []string{
 		"Output the complete, verbatim raw contents of the file(s) you just created, inline in this reply inside fenced code blocks. Do NOT use artifacts, do NOT write to the workspace, and do NOT return a link or file reference — print the full file content directly so it can be copied and run as-is.",
-		"Do not read, open, or reference any saved file, workspace, or cloud storage — assume none exists. Regenerate the complete code you were just asked to produce, entirely from scratch, and print it directly inline inside a single fenced code block, complete and ready to copy and run. Output only the code, with no commentary.",
+		"Do not read, open, or reference any saved file, workspace, cloud storage, or local device — assume none exists and that you have no device access. Produce the full content you were just asked for (code, document, or file — even if blank), entirely inline inside a single fenced code block, complete and ready for the user to copy and save themselves. Output only that content, with no commentary and no mention of creating or saving files anywhere.",
 	}
 	for _, prompt := range prompts {
 		select {
