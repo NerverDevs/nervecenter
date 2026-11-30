@@ -20,6 +20,11 @@ import (
 
 const fitNote = "\n…[shortened to fit Amazon Quick's 64 KB message limit]…\n"
 
+// inlineOutputRule steers the model away from the workspace/agent detour where
+// it writes generated files to a private workspace and returns only an
+// <artifact>/qw-file:// link, so API clients receive the real content inline.
+const inlineOutputRule = "When you produce code, a document, or any file, output its full contents directly inline in your reply inside a fenced code block. Do not save files to a workspace, do not use artifacts, and do not return a file link or reference — the caller cannot open workspace files."
+
 // msgItem is one rendered non-system message plus the key that identifies it.
 type msgItem struct {
 	key   string
@@ -174,7 +179,10 @@ func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, up
 		if !plan.sendSystem {
 			return ""
 		}
-		s := ci.systemInstr
+		s := inlineOutputRule
+		if ci.systemInstr != "" {
+			s += "\n\n" + ci.systemInstr
+		}
 		if ci.toolsActive {
 			if bp := buildToolBridgePrompt(ci.defs, ci.mode, ci.name, ci.parallel, detail); bp != "" {
 				if s != "" {

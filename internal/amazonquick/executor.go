@@ -168,6 +168,17 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		if onEvent != nil && strings.TrimSpace(res.text) != "" {
 			onEvent(streamEvent{kind: "text", text: res.text})
 		}
+	} else if artifactStub(res.text) {
+		// In its workspace/agent mode the model sometimes writes the generated
+		// file to its private workspace and only returns an <artifact>/qw-file://
+		// reference. Pull the real content back inline so the client gets usable
+		// code instead of a dead link.
+		if resolved := e.resolveArtifact(ctx, p, thread, res); resolved.text != res.text {
+			if onEvent != nil {
+				onEvent(streamEvent{kind: "text", text: "\n\n" + resolved.text})
+			}
+			res = resolved
+		}
 	}
 	if strings.TrimSpace(res.text) == "" {
 		if matched != nil {
@@ -229,6 +240,40 @@ func (e *Executor) awaitTranscription(ctx context.Context, p preparedRequest, th
 		return res
 	}
 	return first
+}
+
+// artifactStub reports whether a reply is just a workspace/agent artifact
+// reference (an <artifact> tag or a qw-file:// link) rather than inline content.
+func artifactStub(text string) bool {
+	return strings.Contains(text, "qw-file://") ||
+		strings.Contains(text, "<artifact") ||
+		strings.Contains(text, "workspace/artifacts/")
+}
+
+// resolveArtifact asks the model, in the same thread with thinking off, to print
+// the file it just wrote to its workspace inline, so the client receives the real
+// content instead of a private link. Falls back to the first reply on failure.
+func (e *Executor) resolveArtifact(ctx context.Context, p preparedRequest, thread string, first chatResult) chatResult {
+	in := turnInput{
+		prompt: "Output the complete, verbatim raw contents of the file(s) you just created, inline in this reply inside fenced code blocks. Do NOT use artifacts, do NOT write to the workspace, and do NOT return a link or file reference — print the full file content directly so it can be copied and run as-is.",
+		model:    p.compose.model,
+		threadID: thread,
+		// Thinking/agent mode is what triggers the workspace detour, so the
+		// extraction turn runs with it off for a stable inline dump.
+		thinkingEffort: "off",
+	}
+	body, _, errFinalize := finalizeTurn(ctx, p.session, p.config, in)
+	if errFinalize != nil {
+		return first
+	}
+	res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, nil)
+	if errChat != nil {
+		return first
+	}
+	if strings.TrimSpace(res.text) == "" || artifactStub(res.text) {
+		return first
+	}
+	return res
 }
 
 func originalRequest(req clipexec.Request, opts clipexec.Options) []byte {
