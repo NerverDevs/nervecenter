@@ -97,6 +97,17 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 	identity := digest(a.ID + "\x00" + p.session.wsHost + "\x00" + p.session.jwt)
 	conversation := conversationFrom(opts)
 	keys := p.compose.keys()
+	if conversation == "" && len(keys) > 0 {
+		// OpenAI-style relays (new-api, most SDKs) resend the whole history every
+		// turn and carry no conversation id, so thread reuse never engaged and
+		// each turn started a fresh Amazon Quick thread — re-sending the prior
+		// messages as fresh input instead of letting the server cache them. Fall
+		// back to bucketing by the conversation's opening message so a follow-up
+		// that extends a known history is matched to that thread (prefix match in
+		// match() still guarantees it is a true continuation), and the earlier
+		// turns are served from cache rather than re-counted as new input.
+		conversation = "hist:" + keys[0]
+	}
 	var matched *threadRecord
 	if conversation != "" {
 		matched = e.threads.match(identity, conversation, p.compose.systemDigest, keys)

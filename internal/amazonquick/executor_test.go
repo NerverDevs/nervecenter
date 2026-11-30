@@ -121,6 +121,34 @@ func TestAmazonQuickNativePayloadFinalizedOnContinuationFallback(t *testing.T) {
 	}
 }
 
+func TestAmazonQuickThreadReuseWithoutConversationID(t *testing.T) {
+	turns := make(chan []byte, 2)
+	ex, a := mockQuick(t, nil, func(conn *websocket.Conn, body []byte) {
+		turns <- body
+		writeFrames(t, conn, `{"type":"text_delta","payload":{"text":"answer"}}`, `{"type":"turn_usage","payload":{"input_tokens":4,"output_tokens":2}}`, `{"type":"turn_completed"}`)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// No conversation metadata and no conversation headers, as with an OpenAI
+	// relay that resends the full history every turn.
+	opts := clipexec.Options{}
+	req := clipexec.Request{Model: "smart", Payload: []byte(`{"messages":[{"role":"user","content":"first"}]}`)}
+	if _, err := ex.Execute(ctx, a, req, opts); err != nil {
+		t.Fatal(err)
+	}
+	req.Payload = []byte(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"answer"},{"role":"user","content":"second"}]}`)
+	if _, err := ex.Execute(ctx, a, req, opts); err != nil {
+		t.Fatal(err)
+	}
+	first, second := <-turns, <-turns
+	if tid1, tid2 := ojson.GetBytes(first, "payload.thread_id").String(), ojson.GetBytes(second, "payload.thread_id").String(); tid1 == "" || tid1 != tid2 {
+		t.Fatalf("history-based reuse should continue the same thread: %q vs %q", tid1, tid2)
+	}
+	if text := ojson.GetBytes(second, "payload.text").String(); text != "second" {
+		t.Fatalf("continuation should send only the new message, got %q", text)
+	}
+}
+
 func TestAmazonQuickStreamReturnsClientToolCall(t *testing.T) {
 	ex, a := mockQuick(t, nil, func(conn *websocket.Conn, body []byte) {
 		if !strings.Contains(ojson.GetBytes(body, "payload.custom_prompt").String(), "lookup") {

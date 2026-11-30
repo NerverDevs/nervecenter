@@ -497,7 +497,7 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 // function calls. Ignore JSON formatting differences in returned arguments.
 func assistantMessageKey(text string, calls []parsedReply) string {
 	var fingerprint strings.Builder
-	fmt.Fprintf(&fingerprint, "%q", text)
+	fmt.Fprintf(&fingerprint, "%q", normalizeKeyText(text))
 	for _, call := range calls {
 		args := strings.TrimSpace(call.arguments)
 		var compact bytes.Buffer

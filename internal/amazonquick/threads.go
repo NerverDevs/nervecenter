@@ -30,6 +30,20 @@ func digest(text string) string {
 	sum := sha256.Sum256([]byte(text))
 	return hex.EncodeToString(sum[:])[:24]
 }
+// normalizeKeyText canonicalizes message text before fingerprinting so thread
+// reuse survives insignificant differences between the reply we produced and the
+// reply a client echoes back on the next turn (CRLF vs LF and trailing
+// whitespace in particular). The same normalization is applied to both sides, so
+// only cosmetic differences are collapsed.
+func normalizeKeyText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
 
 // messageKey identifies a user message or tool result when the client repeats it.
 func messageKey(role, toolCallID, name, content string) string {
@@ -37,7 +51,7 @@ func messageKey(role, toolCallID, name, content string) string {
 	if role == "" {
 		role = "user"
 	}
-	return role + ":" + digest(toolCallID+"\n"+name+"\n"+content)
+	return role + ":" + digest(toolCallID+"\n"+name+"\n"+normalizeKeyText(content))
 }
 
 // conversationFrom resolves the conversation id for a request.
