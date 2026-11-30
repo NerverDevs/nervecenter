@@ -169,11 +169,13 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		if onEvent != nil && strings.TrimSpace(res.text) != "" {
 			onEvent(streamEvent{kind: "text", text: res.text})
 		}
-	} else if artifactStub(res.text) {
+	} else if needsArtifactResolve(res.text) {
 		// In its workspace/agent mode the model sometimes writes the generated
-		// file to its private workspace and only returns an <artifact>/qw-file://
-		// reference. Pull the real content back inline so the client gets usable
-		// code instead of a dead link.
+		// file to its private (cloud) workspace and only returns an
+		// <artifact>/qw-file:// reference, or refuses that the file "is in the
+		// cloud, not local". Pull the real content back inline — reading the file
+		// if possible, otherwise regenerating it — so the client gets usable code
+		// instead of a dead link or a refusal.
 		if resolved := e.resolveArtifact(ctx, p, thread, res); resolved.text != res.text {
 			if onEvent != nil {
 				onEvent(streamEvent{kind: "text", text: "\n\n" + resolved.text})
@@ -251,30 +253,78 @@ func artifactStub(text string) bool {
 		strings.Contains(text, "workspace/artifacts/")
 }
 
-// resolveArtifact asks the model, in the same thread with thinking off, to print
-// the file it just wrote to its workspace inline, so the client receives the real
-// content instead of a private link. Falls back to the first reply on failure.
+// cloudRefusal reports whether a short reply is the model refusing to hand back
+// content because it lives in its (cloud) workspace rather than inline — e.g.
+// "the file is in the cloud, not local, I can't read it back". Only short replies
+// are treated this way so a long, genuine code dump that merely mentions a cloud
+// is never misclassified.
+func cloudRefusal(text string) bool {
+	if len([]rune(text)) > 700 {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, marker := range []string{"not local", "stored in the cloud", "in the cloud", "cannot access", "can't access", "cannot read", "can't read", "unable to read", "unable to retrieve", "cannot retrieve", "don't have access", "do not have access"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	for _, marker := range []string{"云端", "不在本地", "无法读取", "无法访问", "无法获取", "读取不到", "取不出"} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// needsArtifactResolve reports whether a first-turn reply withheld the real
+// content and should be resolved via a follow-up turn.
+func needsArtifactResolve(text string) bool {
+	return artifactStub(text) || cloudRefusal(text)
+}
+
+// extractionFailed reports whether an artifact-resolution reply still failed to
+// produce usable inline content.
+func extractionFailed(text string) bool {
+	return strings.TrimSpace(text) == "" || artifactStub(text) || cloudRefusal(text)
+}
+
+// resolveArtifact recovers the real content when the model answered with only a
+// workspace/cloud reference instead of inline code. It first asks the model to
+// print the file it just wrote; if that is refused ("the file is in the cloud,
+// not local"), it asks the model to regenerate the content from scratch inline,
+// which does not depend on reading any saved file. Falls back to the first reply.
 func (e *Executor) resolveArtifact(ctx context.Context, p preparedRequest, thread string, first chatResult) chatResult {
-	in := turnInput{
-		prompt: "Output the complete, verbatim raw contents of the file(s) you just created, inline in this reply inside fenced code blocks. Do NOT use artifacts, do NOT write to the workspace, and do NOT return a link or file reference — print the full file content directly so it can be copied and run as-is.",
-		model:    p.compose.model,
-		threadID: thread,
-		// Thinking/agent mode is what triggers the workspace detour, so the
-		// extraction turn runs with it off for a stable inline dump.
-		thinkingEffort: "off",
+	prompts := []string{
+		"Output the complete, verbatim raw contents of the file(s) you just created, inline in this reply inside fenced code blocks. Do NOT use artifacts, do NOT write to the workspace, and do NOT return a link or file reference — print the full file content directly so it can be copied and run as-is.",
+		"Do not read, open, or reference any saved file, workspace, or cloud storage — assume none exists. Regenerate the complete code you were just asked to produce, entirely from scratch, and print it directly inline inside a single fenced code block, complete and ready to copy and run. Output only the code, with no commentary.",
 	}
-	body, _, errFinalize := finalizeTurn(ctx, p.session, p.config, in)
-	if errFinalize != nil {
-		return first
+	for _, prompt := range prompts {
+		select {
+		case <-ctx.Done():
+			return first
+		default:
+		}
+		in := turnInput{
+			prompt:   prompt,
+			model:    p.compose.model,
+			threadID: thread,
+			// Thinking/agent mode is what triggers the workspace detour, so the
+			// extraction turns run with it off for a stable inline dump.
+			thinkingEffort: "off",
+		}
+		body, _, errFinalize := finalizeTurn(ctx, p.session, p.config, in)
+		if errFinalize != nil {
+			continue
+		}
+		res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, nil)
+		if errChat != nil {
+			continue
+		}
+		if !extractionFailed(res.text) {
+			return res
+		}
 	}
-	res, errChat := runChat(ctx, e.dialer, p.session, p.config, body, nil)
-	if errChat != nil {
-		return first
-	}
-	if strings.TrimSpace(res.text) == "" || artifactStub(res.text) {
-		return first
-	}
-	return res
+	return first
 }
 
 func originalRequest(req clipexec.Request, opts clipexec.Options) []byte {
