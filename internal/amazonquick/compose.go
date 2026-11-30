@@ -179,9 +179,19 @@ func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, up
 		if !plan.sendSystem {
 			return ""
 		}
-		s := inlineOutputRule
+		// The inline-output rule only applies to plain API/chat callers who cannot
+		// open workspace files. When the client supplies tools it is an agent
+		// harness (Codex CLI, Claude Code, etc.) that executes file writes locally,
+		// so the model must be free to use those tools instead of inlining.
+		s := ""
+		if !ci.toolsActive {
+			s = inlineOutputRule
+		}
 		if ci.systemInstr != "" {
-			s += "\n\n" + ci.systemInstr
+			if s != "" {
+				s += "\n\n"
+			}
+			s += ci.systemInstr
 		}
 		if ci.toolsActive {
 			if bp := buildToolBridgePrompt(ci.defs, ci.mode, ci.name, ci.parallel, detail); bp != "" {

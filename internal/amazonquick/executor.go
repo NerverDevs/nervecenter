@@ -169,13 +169,14 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		if onEvent != nil && strings.TrimSpace(res.text) != "" {
 			onEvent(streamEvent{kind: "text", text: res.text})
 		}
-	} else if needsArtifactResolve(res.text) {
+	} else if !p.compose.toolsActive && needsArtifactResolve(res.text) {
 		// In its workspace/agent mode the model sometimes writes the generated
 		// file to its private (cloud) workspace and only returns an
 		// <artifact>/qw-file:// reference, or refuses that the file "is in the
 		// cloud, not local". Pull the real content back inline — reading the file
 		// if possible, otherwise regenerating it — so the client gets usable code
-		// instead of a dead link or a refusal.
+		// instead of a dead link or a refusal. Skipped when the client supplies
+		// tools, since then an agent harness handles file writes locally.
 		if resolved := e.resolveArtifact(ctx, p, thread, res); resolved.text != res.text {
 			if onEvent != nil {
 				onEvent(streamEvent{kind: "text", text: "\n\n" + resolved.text})
