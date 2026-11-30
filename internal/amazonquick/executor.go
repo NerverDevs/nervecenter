@@ -253,22 +253,23 @@ func artifactStub(text string) bool {
 		strings.Contains(text, "workspace/artifacts/")
 }
 
-// cloudRefusal reports whether a short reply is the model refusing to hand back
-// content because it lives in its (cloud) workspace rather than inline — e.g.
-// "the file is in the cloud, not local, I can't read it back". Only short replies
-// are treated this way so a long, genuine code dump that merely mentions a cloud
-// is never misclassified.
+// cloudRefusal reports whether a short reply is the model withholding the real
+// content because it kept the file to itself — e.g. "the file is in the cloud,
+// not local", or "the gateway didn't accept the write call so I saved the HTML
+// locally, open it offline". Only short replies are treated this way so a long,
+// genuine code dump that merely mentions a cloud or a local save is never
+// misclassified.
 func cloudRefusal(text string) bool {
 	if len([]rune(text)) > 700 {
 		return false
 	}
 	lower := strings.ToLower(text)
-	for _, marker := range []string{"not local", "stored in the cloud", "in the cloud", "cannot access", "can't access", "cannot read", "can't read", "unable to read", "unable to retrieve", "cannot retrieve", "don't have access", "do not have access"} {
+	for _, marker := range []string{"not local", "stored in the cloud", "in the cloud", "cannot access", "can't access", "cannot read", "can't read", "unable to read", "unable to retrieve", "cannot retrieve", "don't have access", "do not have access", "saved it to your", "saved the file locally", "saved it locally", "gateway did not accept", "gateway didn't accept", "did not accept the write", "open it offline", "download it from"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
-	for _, marker := range []string{"云端", "不在本地", "无法读取", "无法访问", "无法获取", "读取不到", "取不出"} {
+	for _, marker := range []string{"云端", "不在本地", "无法读取", "无法访问", "无法获取", "读取不到", "取不出", "保存到了本机", "保存到本机", "保存到了本地", "保存到本地", "网关没有接受", "网关未接受", "离线打开"} {
 		if strings.Contains(text, marker) {
 			return true
 		}

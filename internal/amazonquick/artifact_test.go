@@ -19,8 +19,10 @@ func TestArtifactDetectionHelpers(t *testing.T) {
 		{"qw-file link", "Saved it: qw-file://workspace/artifacts/a.html", true, false, true, true},
 		{"cloud refusal en", "The file is stored in the cloud, not local, so I cannot read it back.", false, true, true, true},
 		{"cloud refusal zh", "文件在云端不在本地，取不出来。", false, true, true, true},
+		{"saved local refusal zh", "网关没有接受写文件调用，所以我把模型输出的HTML保存到了本机，文件可以直接用浏览器离线打开。", false, true, true, true},
 		{"empty", "   ", false, false, false, true},
 		{"long content mentioning cloud", strings.Repeat("x", 800) + " a nice cloud shape in the sky", false, false, false, false},
+		{"long html with local-save preamble", "保存为 .html 文件后可直接在浏览器离线打开：\n" + strings.Repeat("<div>x</div>", 80), false, false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
