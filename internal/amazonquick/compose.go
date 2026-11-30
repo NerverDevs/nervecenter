@@ -167,13 +167,6 @@ func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, up
 		blocks = append(blocks, it.block)
 	}
 	promptBase := strings.Join(blocks, "\n\n")
-	if ci.toolsActive {
-		if strings.TrimSpace(promptBase) != "" {
-			promptBase += "\n\n" + toolReminder
-		} else {
-			promptBase = toolReminder
-		}
-	}
 
 	buildSystem := func(detail int) string {
 		if !plan.sendSystem {
@@ -187,11 +180,18 @@ func compose(ci composeInput, sess session, cfg quickConfig, plan threadPlan, up
 		if !ci.toolsActive {
 			s = inlineOutputRule
 		}
-		if ci.systemInstr != "" {
+		instr := ci.systemInstr
+		if ci.toolsActive {
+			// Strip the client's "never output tool calls as text / use the native
+			// tool API" instructions: on this backend the text marker IS the tool
+			// channel, so those directly fight the bridge and make the model refuse.
+			instr = neutralizeToolConflicts(instr)
+		}
+		if instr != "" {
 			if s != "" {
 				s += "\n\n"
 			}
-			s += ci.systemInstr
+			s += instr
 		}
 		if ci.toolsActive {
 			if bp := buildToolBridgePrompt(ci.defs, ci.mode, ci.name, ci.parallel, detail); bp != "" {

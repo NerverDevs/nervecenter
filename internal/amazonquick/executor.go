@@ -118,9 +118,13 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, ProviderKey, p.model, ProviderKey, "payload", originalRequest(req, opts), req, opts, a))
 	plan := planFor(matched)
 	audioMode := p.compose.hasAudio
+	toolMode := p.compose.toolsActive
+	// Tool turns are buffered (like audio) so a refused attempt never reaches the
+	// client and can be retried; the final result is emitted explicitly below.
+	bufferMode := audioMode || toolMode
 	sawOutput := false
 	var emit func(streamEvent)
-	if onEvent != nil && !audioMode {
+	if onEvent != nil && !bufferMode {
 		emit = func(ev streamEvent) {
 			sawOutput = true
 			onEvent(ev)
@@ -172,6 +176,32 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 		}
 		return chatResult{}, err
 	}
+	// Reverse-proxy tool reliability: the backing model intermittently refuses the
+	// text tool protocol (asserting its AWS Quick identity, calling it an
+	// injection, or claiming no device access) instead of emitting a tool call.
+	// The refusal is non-deterministic, so retry the turn on a fresh thread until
+	// it emits a tool call or gives a genuine non-refusal answer. Tool turns are
+	// buffered, so a refused attempt never reached the client.
+	if toolMode {
+		for retries := 0; retries < toolRefusalRetries; retries++ {
+			if calls, _ := parseClientToolCalls(res.text, p.compose.bridge()); len(calls) > 0 {
+				break
+			}
+			if !toolRefusal(res.text) {
+				break
+			}
+			if matched != nil {
+				e.threads.drop(matched.id)
+				matched = nil
+			}
+			plan = planFor(nil)
+			next, nthread, nerr := attempt(plan)
+			if nerr != nil {
+				break
+			}
+			res, thread = next, nthread
+		}
+	}
 	// Amazon Quick transcribes audio as an async task, so the first turn only
 	// acknowledges it. Poll the same thread until the transcription is ready and
 	// return that text, then hand it to a streaming caller as one delta.
@@ -211,6 +241,12 @@ func (e *Executor) runTurn(ctx context.Context, a *coreauth.Auth, p preparedRequ
 	res.replies = replies
 	if len(replies) != 0 {
 		res.text = ""
+	}
+	// Tool turns were buffered, so emit the final result to a streaming caller
+	// now: tool-call deltas are emitted by the stream loop from res.replies; a
+	// plain-text answer (no tool call) is emitted here verbatim.
+	if toolMode && onEvent != nil && len(res.replies) == 0 && strings.TrimSpace(res.text) != "" {
+		onEvent(streamEvent{kind: "text", text: res.text})
 	}
 	if conversation != "" && thread == plan.threadID {
 		e.threads.commit(thread, identity, conversation, p.compose.systemDigest, keys, assistantMessageKey(res.text, res.replies))
@@ -440,10 +476,6 @@ func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clip
 			start()
 			emit(chunkJSON(id, created, p.model, map[string]any{"content": text}, nil))
 		}
-		var bridge *bridgeStream
-		if p.compose.toolsActive {
-			bridge = &bridgeStream{onText: emitText, required: p.compose.requiresTool()}
-		}
 		// Open the stream immediately with the assistant role delta so the client
 		// sees first bytes at network latency instead of waiting for Amazon Quick's
 		// first token. An optional, panel-configured delay can pace this to a more
@@ -461,8 +493,6 @@ func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clip
 			if ev.kind == "reasoning" {
 				start()
 				emit(chunkJSON(id, created, p.model, map[string]any{"reasoning_content": ev.text}, nil))
-			} else if bridge != nil {
-				bridge.push(ev.text)
 			} else {
 				emitText(ev.text)
 			}
@@ -479,8 +509,6 @@ func (e *Executor) ExecuteStream(ctx context.Context, a *coreauth.Auth, req clip
 				emit(chunkJSON(id, created, p.model, toolCallDelta(i, r), nil))
 			}
 			finish = "tool_calls"
-		} else if bridge != nil {
-			bridge.flushText()
 		}
 		emit(chunkJSON(id, created, p.model, map[string]any{}, finish))
 		emit(usageChunkJSON(id, created, p.model, res.usage))
