@@ -24,10 +24,25 @@ func Models() []*registry.ModelInfo {
 			OutputTokenLimit: output,
 		}
 	}
-	return []*registry.ModelInfo{
+	models := []*registry.ModelInfo{
 		mk("smart", "Amazon Quick Smart", 64000),
 		mk("fast", "Amazon Quick Fast", 32000),
 		mk("balanced", "Amazon Quick Balanced", 64000),
 		mk(autoModelID, "Amazon Quick Auto", 64000),
 	}
+	// Also accept the backing Claude model names so relays that pass the model
+	// through unchanged (e.g. new-api with anthropic_passthrough forwarding
+	// claude-opus-5-5) route to this provider instead of failing with
+	// "unknown provider". quickMode maps opus/sonnet to the smart mode and haiku
+	// to the fast mode, so the right agent mode is still selected.
+	for _, id := range []string{
+		"claude-opus-5-5", "claude-opus-5",
+		"claude-sonnet-5-5", "claude-sonnet-5",
+	} {
+		models = append(models, mk(id, "Amazon Quick ("+id+")", 64000))
+	}
+	for _, id := range []string{"claude-haiku-5-5", "claude-haiku-5"} {
+		models = append(models, mk(id, "Amazon Quick ("+id+")", 32000))
+	}
+	return models
 }
