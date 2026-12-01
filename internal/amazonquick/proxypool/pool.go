@@ -38,6 +38,7 @@ type Settings struct {
 	AutoAssign        bool   `json:"auto_assign"`
 	FirstByteDelayMs  int    `json:"first_byte_delay_ms"`
 	ThinkingEffortCap string `json:"thinking_effort_cap,omitempty"`
+	WebSearch         *bool  `json:"web_search,omitempty"`
 }
 
 // Normalize accepts a concrete proxy URL or legacy host:port[:user:password] shorthand.

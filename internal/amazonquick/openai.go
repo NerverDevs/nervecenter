@@ -464,7 +464,7 @@ func buildComposeInput(req openaiChatRequest, suffixEffort string) (composeInput
 		reqEffort = strings.TrimSpace(req.Reasoning.Effort)
 	}
 	quick := quickMode(req.Model)
-	webSearch := false
+	webSearch := WebSearchDefaultOn()
 	if req.WebSearchEnabled != nil {
 		webSearch = *req.WebSearchEnabled
 	}

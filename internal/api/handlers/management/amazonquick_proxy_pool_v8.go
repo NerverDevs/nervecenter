@@ -184,9 +184,10 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 		AutoAssign        *bool   `json:"auto_assign"`
 		FirstByteDelayMs  *int    `json:"first_byte_delay_ms"`
 		ThinkingEffortCap *string `json:"thinking_effort_cap"`
+		WebSearch         *bool   `json:"web_search"`
 	}
-	if err := json.Unmarshal(raw, &input); err != nil || (input.AutoAssign == nil && input.FirstByteDelayMs == nil && input.ThinkingEffortCap == nil) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "provide auto_assign, first_byte_delay_ms and/or thinking_effort_cap"})
+	if err := json.Unmarshal(raw, &input); err != nil || (input.AutoAssign == nil && input.FirstByteDelayMs == nil && input.ThinkingEffortCap == nil && input.WebSearch == nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "provide auto_assign, first_byte_delay_ms, thinking_effort_cap and/or web_search"})
 		return
 	}
 	if input.FirstByteDelayMs != nil && (*input.FirstByteDelayMs < 0 || *input.FirstByteDelayMs > 60000) {
@@ -222,12 +223,18 @@ func (h *Handler) SetAmazonQuickProxyPoolSettings(c *gin.Context) {
 			settings.ThinkingEffortCap = *input.ThinkingEffortCap
 		}
 	}
+	if input.WebSearch != nil {
+		settings.WebSearch = input.WebSearch
+	}
 	if errSave := settings.Save(path); errSave != nil {
 		quickPoolError(c, http.StatusInternalServerError, errSave)
 		return
 	}
 	amazonquick.SetStreamOpenDelayMs(settings.FirstByteDelayMs)
 	amazonquick.SetThinkingEffortCap(settings.ThinkingEffortCap)
+	if settings.WebSearch != nil {
+		amazonquick.SetWebSearchDefault(*settings.WebSearch)
+	}
 	c.JSON(http.StatusOK, gin.H{"settings": settings})
 }
 

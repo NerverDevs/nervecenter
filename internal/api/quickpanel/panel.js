@@ -95,6 +95,7 @@
       el("auto-assign").checked = data.settings.auto_assign;
       el("first-byte-delay").value = ((data.settings.first_byte_delay_ms || 0) / 1000).toString();
       el("thinking-cap").value = data.settings.thinking_effort_cap || "high";
+      el("web-search").checked = data.settings.web_search !== false;
     }
     renderPoolPage();
   }
@@ -564,10 +565,12 @@
       auto_assign: el("auto-assign").checked,
       first_byte_delay_ms: Math.round(seconds * 1000),
       thinking_effort_cap: el("thinking-cap").value,
+      web_search: el("web-search").checked,
     });
     el("auto-assign").checked = data.settings.auto_assign;
     el("first-byte-delay").value = ((data.settings.first_byte_delay_ms || 0) / 1000).toString();
     el("thinking-cap").value = data.settings.thinking_effort_cap || "high";
+    el("web-search").checked = data.settings.web_search !== false;
     message("status", "已保存设置。");
   });
   button("export", "准备导出…", async () => {
